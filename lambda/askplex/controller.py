@@ -1258,7 +1258,10 @@ class Controller:
 
         # Get the playlist object
         try:
-            plex_track_list =  self.section.playlist(title=playlist_best_match)
+            playlist_obj = self.section.playlist(title=playlist_best_match)
+            plex_track_list = playlist_obj.fetchItems(
+                f"{playlist_obj.key}/items", maxresults=config.PMS_DEFAULT_MAX_RESULTS
+            )
         except NotFound  as exception:
             speak_output = data[prompts.PMS_PLAYLIST_SEARCH_EMPTY].format(playlist.value)
             self.logger.error(exception)
@@ -1267,6 +1270,11 @@ class Controller:
             speak_output = data[prompts.PMS_PLAYLIST_SEARCH_ERROR].format(playlist.value)
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
+
+        if len(plex_track_list) == 0:
+            speak_output = data[prompts.PMS_PLAYLIST_EMPTY].format(playlist.value)
+            self.logger.error(speak_output)
+            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         playlist_name = data[prompts.PMS_PLNAME_PLAYLIST].format(playlist.value)
         self.clear_playlist()
