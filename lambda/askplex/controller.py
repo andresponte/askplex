@@ -932,14 +932,25 @@ class Controller:
         ]
 
     def search_best_tracks(self, query: str, artist: Artist) -> List[Track]:
+        max_results = config.PMS_DEFAULT_MAX_RESULTS
         candidates = self.section.searchTracks(
-            title=query, maxresults=config.PMS_DEFAULT_MAX_RESULTS
+            title=query, maxresults=max_results
         )
         matched_tracks = self.find_best_tracks(query, candidates, artist)
-        if matched_tracks:
+        if not matched_tracks:
+            return self.find_best_tracks(query, artist.tracks(), artist)
+
+        if len(candidates) < max_results:
             return matched_tracks
 
-        return self.find_best_tracks(query, artist.tracks(), artist)
+        matched_title = matched_tracks[0].title
+        all_title_candidates = self.section.searchTracks(
+            title=matched_title, maxresults=None
+        )
+        complete_matches = self.find_best_tracks(
+            matched_title, all_title_candidates, artist
+        )
+        return complete_matches or matched_tracks
 
     def find_best_album(
         self, query: str, candidates: List[Album], artist: Artist
