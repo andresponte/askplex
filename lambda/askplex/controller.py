@@ -16,7 +16,7 @@ from datetime import datetime
 from number_parser import parse
 from number_parser.parser import SUPPORTED_LANGUAGES
 from urllib.parse import urlsplit, urlunsplit
-from plexapi.audio import Track
+from plexapi.audio import Album, Artist, Track
 from plexapi.server import PlexServer
 from plexapi.exceptions import NotFound
 
@@ -833,6 +833,90 @@ class Controller:
         return candidates[index]
 
 
+    def find_best_artist(
+        self, query: str, candidates: List[Artist]
+    ) -> Optional[Artist]:
+        if not candidates:
+            return None
+
+        artist_title = self.best_match(query, [artist.title for artist in candidates])
+        if artist_title is None:
+            return None
+
+        return next(
+            (artist for artist in candidates if artist.title == artist_title),
+            None,
+        )
+
+
+    def search_best_artist(self, query: str) -> Optional[Artist]:
+        candidates = self.section.searchArtists(
+            title=query, maxresults=config.PMS_DEFAULT_MAX_RESULTS
+        )
+        matched_artist = self.find_best_artist(query, candidates)
+        if matched_artist is not None:
+            return matched_artist
+
+        return self.find_best_artist(query, self.section.all())
+
+    def find_best_tracks(
+        self, query: str, candidates: List[Track], artist: Artist
+    ) -> List[Track]:
+        artist_tracks = [
+            track for track in candidates
+            if track.grandparentTitle
+            and track.grandparentTitle.casefold() == artist.title.casefold()
+        ]
+        if not artist_tracks:
+            return []
+
+        matched_title = self.best_match(
+            query, sorted({track.title for track in artist_tracks})
+        )
+        if matched_title is None:
+            return []
+
+        return [
+            track for track in artist_tracks
+            if track.title.casefold() == matched_title.casefold()
+        ]
+
+    def search_best_tracks(self, query: str, artist: Artist) -> List[Track]:
+        candidates = self.section.searchTracks(
+            title=query, maxresults=config.PMS_DEFAULT_MAX_RESULTS
+        )
+        matched_tracks = self.find_best_tracks(query, candidates, artist)
+        if matched_tracks:
+            return matched_tracks
+
+        return self.find_best_tracks(query, artist.tracks(), artist)
+
+    def find_best_album(
+        self, query: str, candidates: List[Album], artist: Artist
+    ) -> Optional[str]:
+        artist_albums = [
+            album for album in candidates
+            if album.parentTitle
+            and album.parentTitle.casefold() == artist.title.casefold()
+        ]
+        if not artist_albums:
+            return None
+
+        return self.best_match(
+            query, sorted({album.title for album in artist_albums})
+        )
+
+    def search_best_album(self, query: str, artist: Artist) -> Optional[str]:
+        candidates = self.section.searchAlbums(
+            title=query, maxresults=config.PMS_DEFAULT_MAX_RESULTS
+        )
+        matched_album = self.find_best_album(query, candidates, artist)
+        if matched_album is not None:
+            return matched_album
+
+        return self.find_best_album(query, artist.albums(), artist)
+
+
 #
 # Plex API control
 #
@@ -911,39 +995,28 @@ class Controller:
         if response is not None:
             return response
 
-        # Get the list of all artists
-        artists = sorted({a.title for a in self.section.all()})
-
-        # Get the best match for the artist string
-        artist_best_match = self.best_match(artist.value, artists)
-        if artist_best_match is None:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
-            self.logger.error(speak_output)
-            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
-
-        # Get the artist object
         try:
-            artist_results = self.section.searchArtists(title=artist_best_match)
+            matched_artist = self.search_best_artist(artist.value)
         except Exception as exception:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(artist.value)
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        if len(artist_results) == 0:
+        if matched_artist is None:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         # Get a list the popular tracks by the artist
-        plex_track_list = artist_results[0].popularTracks()
+        plex_track_list = matched_artist.popularTracks()
         if len(plex_track_list) == 0:
             # No popular tracks, so look for any tracks
-            plex_track_list = artist_results[0].tracks()
+            plex_track_list = matched_artist.tracks()
             if len(plex_track_list) == 0:
                 speak_output = data[prompts.PMS_TRACKS_SEARCH_EMPTY]
                 return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
-        playlist_name = data[prompts.PMS_PLNAME_MUSIC_BY_ARTIST].format(artist_results[0].title)
+        playlist_name = data[prompts.PMS_PLNAME_MUSIC_BY_ARTIST].format(matched_artist.title)
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
         self.add_plex_tracks(plex_track_list)
@@ -983,107 +1056,96 @@ class Controller:
         if response is not None:
             return response
         
-        # Get the list of all artists
-        artists = sorted({a.title for a in self.section.all()})
-
-        # Get the best match for the artist string
-        artist_best_match = self.best_match(artist.value, artists)
-        if artist_best_match is None:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
-            self.logger.error(speak_output)
-            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
-
-        # Get the artist object
         try:
-            artist_results = self.section.searchArtists(title=artist_best_match)
+            matched_artist = self.search_best_artist(artist.value)
         except Exception as exception:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(artist.value)
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        if len(artist_results) == 0:
+        if matched_artist is None:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
-        # Get the list of all artist songs
-        artist_tracks = artist_results[0].tracks()
-        songs = sorted({track.title for track in artist_tracks})
-        
-        # Get the best match for the song string
-        song_best_match = self.best_match(song.value, songs)
-        if song_best_match is None:
-            speak_output = data[prompts.PMS_SONG_SEARCH_EMPTY].format(song=song.value, artist=artist_best_match)
+        try:
+            matching_tracks = self.search_best_tracks(song.value, matched_artist)
+        except Exception as exception:
+            speak_output = data[prompts.PMS_SONG_SEARCH_ERROR].format(
+                song=song.value, artist=matched_artist.title
+            )
+            self.logger.error(exception)
+            return self.handler_input.response_builder.speak(speak_output).response
+
+        if not matching_tracks:
+            speak_output = data[prompts.PMS_SONG_SEARCH_EMPTY].format(
+                song=song.value, artist=matched_artist.title
+            )
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         # Search for the track object
         try:
-            matching_tracks = [
-                track for track in artist_tracks
-                if track.title.casefold() == song_best_match.casefold()
-            ]
-            if matching_tracks:
-                if len(matching_tracks) == 1:
-                    plex_track = matching_tracks[0]
-                else:
-                    # If there are multiple matching tracks, use the following selection criteria:
-                    #   1. Select the track with the highest user rating (if available).
-                    #   2. If multiple tracks have the same highest user rating, select the track with the highest popularity (ratingCount).
-                    #   3. If there are still multiple tracks, select the track with the earliest release date (originallyAvailableAt).
-
-                    selection_candidates = matching_tracks
-                    selected_track = None
-
-                    rated_tracks = [
-                        track for track in selection_candidates
-                        if track.userRating is not None
-                    ]
-                    if rated_tracks:
-                        highest_user_rating = max(track.userRating for track in rated_tracks)
-                        top_rated_tracks = [
-                            track for track in rated_tracks
-                            if track.userRating == highest_user_rating
-                        ]
-                        if len(top_rated_tracks) == 1:
-                            selected_track = top_rated_tracks[0]
-                        else:
-                            selection_candidates = top_rated_tracks
-
-                    if selected_track is None:
-                        popular_tracks = [
-                            track for track in selection_candidates
-                            if getattr(track, "ratingCount", None) is not None
-                            and track.ratingCount > 0
-                        ]
-                        if popular_tracks:
-                            highest_popularity = max(track.ratingCount for track in popular_tracks)
-                            top_popular_tracks = [
-                                track for track in popular_tracks
-                                if track.ratingCount == highest_popularity
-                            ]
-                            if len(top_popular_tracks) == 1:
-                                selected_track = top_popular_tracks[0]
-                            else:
-                                selection_candidates = top_popular_tracks
-
-                    if selected_track is not None:
-                        plex_track = selected_track
-                    else:
-                        plex_track = min(
-                            selection_candidates,
-                            key=lambda track: track.album().originallyAvailableAt or datetime.max
-                        )
+            if len(matching_tracks) == 1:
+                plex_track = matching_tracks[0]
             else:
-                speak_output = data[prompts.PMS_SONG_SEARCH_EMPTY].format(song=song.value, artist=artist_best_match)
-                self.logger.error(speak_output)
-                return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
+                # If there are multiple matching tracks, use the following selection criteria:
+                #   1. Select the track with the highest user rating (if available).
+                #   2. If multiple tracks have the same highest user rating, select the track with the highest popularity (ratingCount).
+                #   3. If there are still multiple tracks, select the track with the earliest release date (originallyAvailableAt).
+
+                selection_candidates = matching_tracks
+                selected_track = None
+
+                rated_tracks = [
+                    track for track in selection_candidates
+                    if track.userRating is not None
+                ]
+                if rated_tracks:
+                    highest_user_rating = max(track.userRating for track in rated_tracks)
+                    top_rated_tracks = [
+                        track for track in rated_tracks
+                        if track.userRating == highest_user_rating
+                    ]
+                    if len(top_rated_tracks) == 1:
+                        selected_track = top_rated_tracks[0]
+                    else:
+                        selection_candidates = top_rated_tracks
+
+                if selected_track is None:
+                    popular_tracks = [
+                        track for track in selection_candidates
+                        if getattr(track, "ratingCount", None) is not None
+                        and track.ratingCount > 0
+                    ]
+                    if popular_tracks:
+                        highest_popularity = max(track.ratingCount for track in popular_tracks)
+                        top_popular_tracks = [
+                            track for track in popular_tracks
+                            if track.ratingCount == highest_popularity
+                        ]
+                        if len(top_popular_tracks) == 1:
+                            selected_track = top_popular_tracks[0]
+                        else:
+                            selection_candidates = top_popular_tracks
+
+                if selected_track is not None:
+                    plex_track = selected_track
+                else:
+                    plex_track = min(
+                        selection_candidates,
+                        key=lambda track: track.album().originallyAvailableAt or datetime.max
+                    )
         except Exception as exception:
-            speak_output = data[prompts.PMS_SONG_SEARCH_ERROR].format(song=song.value, artist=artist_best_match)
+            speak_output = data[prompts.PMS_SONG_SEARCH_ERROR].format(
+                song=song.value, artist=matched_artist.title
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        playlist_name = data[prompts.PMS_PLNAME_SONG].format(song=plex_track.title, artist=artist_results[0].title)
+        playlist_name = data[prompts.PMS_PLNAME_SONG].format(
+            song=plex_track.title, artist=matched_artist.title
+        )
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
         self.add_plex_track(plex_track)
@@ -1123,52 +1185,53 @@ class Controller:
         if response is not None:
             return response
         
-        # Get the list of all artists
-        artists = sorted({a.title for a in self.section.all()})
-
-        # Get the best match for the artist string
-        artist_best_match = self.best_match(artist.value, artists)
-        if artist_best_match is None:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
-            self.logger.error(speak_output)
-            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
-
-        # Get the artist object
         try:
-            artist_results = self.section.searchArtists(title=artist_best_match)
+            matched_artist = self.search_best_artist(artist.value)
         except Exception as exception:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(artist.value)
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        if len(artist_results) == 0:
+        if matched_artist is None:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
-        # Get the list of all albums
-        albums = sorted({al.title for al in artist_results[0].albums()})
-        
-        # Get the best match for the album string
-        album_best_match = self.best_match(album.value, albums)
+        try:
+            album_best_match = self.search_best_album(album.value, matched_artist)
+        except Exception as exception:
+            speak_output = data[prompts.PMS_ALBUM_SEARCH_ERROR].format(
+                album=album.value, artist=matched_artist.title
+            )
+            self.logger.error(exception)
+            return self.handler_input.response_builder.speak(speak_output).response
+
         if album_best_match is None:
-            speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(album=album.value, artist=artist_best_match)
+            speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(
+                album=album.value, artist=matched_artist.title
+            )
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         # Search for the album object
         try:
-            plex_track_list = artist_results[0].album(album_best_match)
+            plex_track_list = matched_artist.album(album_best_match)
         except NotFound  as exception:
-            speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(album=album.value, artist=artist_best_match)
+            speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(
+                album=album.value, artist=matched_artist.title
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
         except Exception as exception:
-            speak_output = data[prompts.PMS_ALBUM_SEARCH_ERROR].format(album=album.value, artist=artist_best_match)
+            speak_output = data[prompts.PMS_ALBUM_SEARCH_ERROR].format(
+                album=album.value, artist=matched_artist.title
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        playlist_name = data[prompts.PMS_PLNAME_ALBUM].format(album=album_best_match, artist=artist_results[0].title)
+        playlist_name = data[prompts.PMS_PLNAME_ALBUM].format(
+            album=album_best_match, artist=matched_artist.title
+        )
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
         self.add_plex_tracks(plex_track_list)
