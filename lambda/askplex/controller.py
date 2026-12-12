@@ -423,6 +423,11 @@ class Controller:
         if prevous_track == None:
             return self.handler_input.response_builder.response
 
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
+        playback_info["next_stream_enqueued"] = False
+
         directive = PlayDirective(play_behavior=PlayBehavior.REPLACE_ALL, audio_item=self.track_to_audio_item(prevous_track, 0, None))
         self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
 
@@ -442,6 +447,11 @@ class Controller:
         next_track = self.get_next_track(True)
         if next_track == None:
             return self.handler_input.response_builder.response
+
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
+        playback_info["next_stream_enqueued"] = False
 
         self.logger.debug(f'next_track: {next_track["title"]} by {next_track["artist"]}')
 
