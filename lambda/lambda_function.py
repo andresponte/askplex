@@ -37,6 +37,50 @@ dynamodb_adapter = DynamoDbAdapter(table_name=ddb_table_name, create_table=False
 DYNAMODB_SCHEMA = 0
 _PERSISTENT_ATTRIBUTES_SNAPSHOT_KEY = "_persistent_attributes_snapshot"
 
+
+class PersistenceSchemaError(ValueError):
+    """Raised when persisted data cannot be safely interpreted or migrated."""
+
+
+def _default_persistent_attributes():
+    return {
+        "pms_settings": {
+            "max_results": config.PMS_DEFAULT_MAX_RESULTS,
+            "section_name": config.PMS_DEFAULT_SECTION_NAME,
+        },
+        "playback_setting": {
+            "loop": False,
+            "shuffle": False,
+        },
+        "playback_info": {
+            "playlist": {},
+            "playlist_name": "",
+            "play_order": [],
+            "index": 0,
+            "offset_in_ms": 0,
+            "playback_index_changed": False,
+            "next_stream_enqueued": False,
+            "in_playback_session": False,
+            "playlist_truncated": False,
+        },
+    }
+
+
+def _merge_missing_defaults(attributes, defaults, path=""):
+    for key, default_value in defaults.items():
+        attribute_path = f"{path}.{key}" if path else key
+        if key not in attributes:
+            attributes[key] = deepcopy(default_value)
+        elif isinstance(default_value, dict):
+            current_value = attributes[key]
+            if not isinstance(current_value, dict):
+                raise PersistenceSchemaError(
+                    f"Cannot migrate persisted attribute {attribute_path!r}: "
+                    "expected a map"
+                )
+            _merge_missing_defaults(current_value, default_value, attribute_path)
+
+
 logger.info('Starting AskPlex...')
 
 
@@ -800,41 +844,42 @@ class LoadPersistenceAttributesRequestInterceptor(AbstractRequestInterceptor):
             _PERSISTENT_ATTRIBUTES_SNAPSHOT_KEY
         ] = deepcopy(persistence_attr)
 
-        if len(persistence_attr) == 0:
-            defaults = True
-        else:
-            schema = persistence_attr.get("schema")
-            if schema is None:
-                defaults = True
-            else:
-                if int(schema) == DYNAMODB_SCHEMA:
-                    defaults = False
-                else:
-                    defaults = True
-
-        if defaults:
-            # Set the default values
+        defaults = _default_persistent_attributes()
+        if not persistence_attr:
+            persistence_attr.update(defaults)
             persistence_attr["schema"] = DYNAMODB_SCHEMA
-            persistence_attr["pms_settings"] = {
-                "max_results": config.PMS_DEFAULT_MAX_RESULTS,
-                "section_name": config.PMS_DEFAULT_SECTION_NAME
-            }
-            persistence_attr["playback_setting"] = {
-                "loop": False,
-                "shuffle": False
-            }
-            persistence_attr["playback_info"] = {
-                "playlist": {},
-                "playlist_name": "",
-                "play_order": [],
-                "index": 0,
-                "offset_in_ms": 0,
-                "playback_index_changed": False,
-                "next_stream_enqueued": False,
-                "in_playback_session": False,
-                "playlist_truncated": False,
-            }
-            logger.debug(f"Controller's default settings loaded")
+            logger.debug("Controller's default settings loaded")
+            return
+
+        if "schema" not in persistence_attr:
+            migrated_attributes = deepcopy(persistence_attr)
+            _merge_missing_defaults(migrated_attributes, defaults)
+            migrated_attributes["schema"] = DYNAMODB_SCHEMA
+            persistence_attr.update(migrated_attributes)
+            logger.info(
+                "Migrated unversioned persistence attributes to schema %s",
+                DYNAMODB_SCHEMA,
+            )
+            return
+
+        schema = persistence_attr["schema"]
+        try:
+            schema_version = int(schema)
+        except (TypeError, ValueError, OverflowError) as exception:
+            raise PersistenceSchemaError(
+                f"Invalid persistence schema {schema!r}"
+            ) from exception
+
+        is_supported_schema = (
+            not isinstance(schema, bool)
+            and schema_version == DYNAMODB_SCHEMA
+            and (isinstance(schema, str) or schema == schema_version)
+        )
+        if not is_supported_schema:
+            raise PersistenceSchemaError(
+                f"Unsupported persistence schema {schema!r}; "
+                f"expected {DYNAMODB_SCHEMA}"
+            )
 
 
 class ResponseLogger(AbstractResponseInterceptor):
