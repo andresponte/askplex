@@ -4,7 +4,7 @@ from datetime import datetime
 from functools import lru_cache
 from logging import Logger
 from typing import List, Dict, Optional
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import unidecode
 
@@ -32,6 +32,53 @@ DYNAMODB_SAFE_ITEM_SIZE_BYTES = 300 * 1024
 _DYNAMODB_TYPE_SERIALIZER = TypeSerializer()
 PERSISTENT_ATTRIBUTES_DIRTY_KEY = "_persistent_attributes_dirty"
 PREVIOUS_TRACK_RESTART_THRESHOLD_MS = 3000
+PLEX_TOKEN_QUERY_PARAM = "X-Plex-Token"
+PERSISTED_TRACK_URL_FIELDS = ("uri", "artist_art", "album_art")
+
+
+def strip_plex_token_from_url(url: Optional[str]) -> Optional[str]:
+    if url is None:
+        return None
+
+    url_parts = urlsplit(url)
+    query = parse_qsl(url_parts.query, keep_blank_values=True)
+    sanitized_query = [
+        (key, value)
+        for key, value in query
+        if key.casefold() != PLEX_TOKEN_QUERY_PARAM.casefold()
+    ]
+    if sanitized_query == query:
+        return url
+
+    return urlunsplit(
+        url_parts._replace(query=urlencode(sanitized_query, doseq=True))
+    )
+
+
+def add_plex_token_to_url(url: Optional[str]) -> Optional[str]:
+    url = strip_plex_token_from_url(url)
+    if url is None or not config.PMS_SERVER_TOKEN:
+        return url
+
+    url_parts = urlsplit(url)
+    query = parse_qsl(url_parts.query, keep_blank_values=True)
+    query.append((PLEX_TOKEN_QUERY_PARAM, config.PMS_SERVER_TOKEN))
+    return urlunsplit(url_parts._replace(query=urlencode(query, doseq=True)))
+
+
+def strip_plex_tokens_from_playlist(playlist: Dict) -> bool:
+    changes = []
+    for track in playlist.values():
+        for field in PERSISTED_TRACK_URL_FIELDS:
+            url = track.get(field)
+            sanitized_url = strip_plex_token_from_url(url)
+            if sanitized_url != url:
+                changes.append((track, field, sanitized_url))
+
+    for track, field, sanitized_url in changes:
+        track[field] = sanitized_url
+
+    return bool(changes)
 
 
 def mark_persistent_attributes_dirty(handler_input: HandlerInput) -> None:
@@ -162,6 +209,10 @@ class Controller:
         self.logger.debug('In add_track()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
+        for field in PERSISTED_TRACK_URL_FIELDS:
+            if field in track:
+                track[field] = strip_plex_token_from_url(track[field])
+
         if "playlist_truncated" not in playback_info:
             self._set_persistent_value(playback_info, "playlist_truncated", False)
 
@@ -360,7 +411,7 @@ class Controller:
                 content_description = track["album"],
                 sources=[
                     display.ImageInstance(
-                        url=track["album_art"]
+                        url=add_plex_token_to_url(track["album_art"])
                     )
                 ]
             )
@@ -369,12 +420,17 @@ class Controller:
                 content_description = track["artist"],
                 sources = [
                     display.ImageInstance(
-                        url = track["artist_art"]
+                        url = add_plex_token_to_url(track["artist_art"])
                     )
                 ]
             )
 
-        stream = Stream(token=track["id"], url=track["uri"], offset_in_milliseconds=offset, expected_previous_token=previous_token)
+        stream = Stream(
+            token=track["id"],
+            url=add_plex_token_to_url(track["uri"]),
+            offset_in_milliseconds=offset,
+            expected_previous_token=previous_token,
+        )
         return AudioItem(stream=stream, metadata=metadata)
 
 

@@ -855,6 +855,9 @@ class LoadPersistenceAttributesRequestInterceptor(AbstractRequestInterceptor):
         if "schema" not in persistence_attr:
             migrated_attributes = deepcopy(persistence_attr)
             _merge_missing_defaults(migrated_attributes, defaults)
+            controller.strip_plex_tokens_from_playlist(
+                migrated_attributes["playback_info"]["playlist"]
+            )
             migrated_attributes["schema"] = DYNAMODB_SCHEMA
             persistence_attr.update(migrated_attributes)
             controller.mark_persistent_attributes_dirty(handler_input)
@@ -882,6 +885,11 @@ class LoadPersistenceAttributesRequestInterceptor(AbstractRequestInterceptor):
                 f"Unsupported persistence schema {schema!r}; "
                 f"expected {DYNAMODB_SCHEMA}"
             )
+
+        playback_info = persistence_attr.get("playback_info", {})
+        playlist = playback_info.get("playlist", {})
+        if controller.strip_plex_tokens_from_playlist(playlist):
+            controller.mark_persistent_attributes_dirty(handler_input)
 
 
 class ResponseLogger(AbstractResponseInterceptor):
