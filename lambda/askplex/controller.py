@@ -535,6 +535,20 @@ class Controller:
 #
 # Playback events
 #
+    def _is_current_playback_event(self) -> bool:
+        request = self.handler_input.request_envelope.request
+        event_token = getattr(request, "token", None)
+        current_track = self.get_current_track()
+        if current_track is None or event_token != current_track.get("id"):
+            self.logger.debug(
+                "Ignoring stale AudioPlayer event token %r; current track token is %r",
+                event_token,
+                current_track.get("id") if current_track else None,
+            )
+            return False
+        return True
+
+
     def playback_started (self) -> Response:
         """
         Handles the event when playback is started.
@@ -544,6 +558,9 @@ class Controller:
         """
 
         self.logger.debug('In playback_started()')
+        if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
+
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
 
@@ -561,6 +578,9 @@ class Controller:
         """
 
         self.logger.debug('In playback_stopped()')
+        if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
+
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
 
@@ -579,6 +599,9 @@ class Controller:
         """
 
         self.logger.debug('In playback_nearly_finished()')
+        if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
+
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
 
@@ -610,6 +633,9 @@ class Controller:
         """
 
         self.logger.debug('In playback_finished()')
+        if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
+
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
 
@@ -636,7 +662,8 @@ class Controller:
         """
 
         self.logger.debug('In playback_failed()')
-        persistence_attr = self.handler_input.attributes_manager.persistent_attributes
+        if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
 
         return self.next_playback()
 
