@@ -745,20 +745,21 @@ class LocalizationInterceptor(AbstractRequestInterceptor):
     """
 
     def process(self, handler_input):
-        locale = handler_input.request_envelope.request.locale
+        locale = getattr(handler_input.request_envelope.request, "locale", None)
+        if not isinstance(locale, str) or not locale:
+            locale = "en-US"
         logger.info("Locale is: {}".format(locale))
         
         # localized strings stored in language_strings.json
         with open("askplex/language_strings.json", encoding="utf-8") as language_prompts:
             language_data = json.load(language_prompts)
-        # set default translation data to broader translation
-        
-        # if a more specialized translation exists, then select it otherwise try with the more generic as a fallback
-        # example: "fr-CA" will pick "fr-CA" translation if exists, otherwise will try with "fr"
-        if locale in language_data:
-            data = language_data[locale]
-        else: 
-            data = language_data[locale[:2]]
+
+        data = language_data.get(locale)
+        if data is None:
+            language = locale.split("-", 1)[0].lower()
+            data = language_data.get(language)
+        if data is None:
+            data = language_data["en"]
 
         handler_input.attributes_manager.request_attributes["_"] = data
 
