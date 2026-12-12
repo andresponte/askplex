@@ -3,6 +3,7 @@ import logging
 import os
 import sys
 from copy import deepcopy
+from pathlib import Path
 
 import boto3
 
@@ -18,6 +19,13 @@ from ask_sdk_dynamodb.adapter import DynamoDbAdapter
 from askplex import config
 from askplex import prompts
 from askplex import controller
+
+
+_LANGUAGE_STRINGS_PATH = (
+    Path(__file__).resolve().parent / "askplex" / "language_strings.json"
+)
+with _LANGUAGE_STRINGS_PATH.open(encoding="utf-8") as language_prompts:
+    _LANGUAGE_DATA = json.load(language_prompts)
 
 
 # Setup Logging
@@ -804,16 +812,12 @@ class LocalizationInterceptor(AbstractRequestInterceptor):
             locale = "en-US"
         logger.info("Locale is: {}".format(locale))
         
-        # localized strings stored in language_strings.json
-        with open("askplex/language_strings.json", encoding="utf-8") as language_prompts:
-            language_data = json.load(language_prompts)
-
-        data = language_data.get(locale)
+        data = _LANGUAGE_DATA.get(locale)
         if data is None:
             language = locale.split("-", 1)[0].lower()
-            data = language_data.get(language)
+            data = _LANGUAGE_DATA.get(language)
         if data is None:
-            data = language_data["en"]
+            data = _LANGUAGE_DATA["en"]
 
         handler_input.attributes_manager.request_attributes["_"] = data
 
