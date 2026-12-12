@@ -1,10 +1,14 @@
 import json
 import random
+from datetime import datetime
+from functools import lru_cache
+from logging import Logger
+from typing import List, Dict, Optional
+from urllib.parse import urlsplit, urlunsplit
+
 import unidecode
 
 from boto3.dynamodb.types import TypeSerializer
-from typing import List, Dict, Optional
-from logging import Logger
 
 from ask_sdk_model import Response
 from ask_sdk_model.interfaces.audioplayer import AudioItem, Stream, AudioItemMetadata, PlayDirective, PlayBehavior, StopDirective
@@ -12,10 +16,8 @@ from ask_sdk_model.interfaces import display
 from ask_sdk_core.handler_input import HandlerInput
 from ask_sdk_core.utils import get_slot_value_v2
 
-from datetime import datetime
 from number_parser import parse
 from number_parser.parser import SUPPORTED_LANGUAGES
-from urllib.parse import urlsplit, urlunsplit
 from plexapi.audio import Album, Artist, Track
 from plexapi.server import PlexServer
 from plexapi.exceptions import NotFound
@@ -28,6 +30,15 @@ from . import prompts
 # Leave 100 KiB below DynamoDB's 400 KiB item limit for serialization overhead.
 DYNAMODB_SAFE_ITEM_SIZE_BYTES = 300 * 1024
 _DYNAMODB_TYPE_SERIALIZER = TypeSerializer()
+
+
+@lru_cache(maxsize=4096)
+def _normalize_text_cached(text: str, lang: str) -> str:
+    text = unidecode.unidecode(text.lower())
+    text = parse(text, language="en")
+    if lang in SUPPORTED_LANGUAGES and lang != "en":
+        text = parse(text, language=lang)
+    return text.strip()
 
 
 def _estimate_dynamodb_serialized_size(value: object) -> int:
@@ -798,17 +809,7 @@ class Controller:
         locale = self.handler_input.request_envelope.request.locale
         lang = locale.split("-", 1)[0].lower()
 
-        # convert to lowercase and remove accents
-        text = unidecode.unidecode(text.lower())
-        
-        # convert english number names
-        text = parse(text, language="en")
-
-        # convert number names according to locale
-        if lang in SUPPORTED_LANGUAGES and lang != "en":
-            text = parse(text, language=lang)
-        
-        return text.strip()
+        return _normalize_text_cached(text, lang)
 
 
     def best_match(self, query: str, candidates: List[str]) -> Optional[str]:

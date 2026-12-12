@@ -1,7 +1,9 @@
-import logging
-import sys
 import json
+import logging
 import os
+import sys
+from copy import deepcopy
+
 import boto3
 
 from ask_sdk_core.dispatch_components import AbstractRequestHandler, AbstractRequestInterceptor, AbstractResponseInterceptor, AbstractExceptionHandler
@@ -33,6 +35,7 @@ ddb_resource = boto3.resource('dynamodb', region_name=ddb_region)
 dynamodb_adapter = DynamoDbAdapter(table_name=ddb_table_name, create_table=False, dynamodb_resource=ddb_resource)
 
 DYNAMODB_SCHEMA = 0
+_PERSISTENT_ATTRIBUTES_SNAPSHOT_KEY = "_persistent_attributes_snapshot"
 
 logger.info('Starting AskPlex...')
 
@@ -793,6 +796,9 @@ class LoadPersistenceAttributesRequestInterceptor(AbstractRequestInterceptor):
     def process(self, handler_input):
         # type: (HandlerInput) -> None
         persistence_attr = handler_input.attributes_manager.persistent_attributes
+        handler_input.attributes_manager.request_attributes[
+            _PERSISTENT_ATTRIBUTES_SNAPSHOT_KEY
+        ] = deepcopy(persistence_attr)
 
         if len(persistence_attr) == 0:
             defaults = True
@@ -852,7 +858,20 @@ class SavePersistenceAttributesResponseInterceptor(AbstractResponseInterceptor):
 
     def process(self, handler_input, response):
         # type: (HandlerInput, Response) -> None
-        handler_input.attributes_manager.save_persistent_attributes()
+        request_attributes = handler_input.attributes_manager.request_attributes
+        if _PERSISTENT_ATTRIBUTES_SNAPSHOT_KEY not in request_attributes:
+            logger.warning(
+                "Persistent-attribute snapshot missing; skipping automatic save"
+            )
+            return
+
+        original_attributes = request_attributes.pop(
+            _PERSISTENT_ATTRIBUTES_SNAPSHOT_KEY
+        )
+        if original_attributes != handler_input.attributes_manager.persistent_attributes:
+            handler_input.attributes_manager.save_persistent_attributes()
+        else:
+            logger.debug("Persistent attributes unchanged; skipping DynamoDB write")
 
 
 # Create custom skill
