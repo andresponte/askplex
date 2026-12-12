@@ -746,13 +746,15 @@ class Controller:
         """
 
         self.logger.debug('In add_plex_track()')
+        artist_art = plex_track.grandparentArt
+        album_art = plex_track.parentThumb
         track = {
                 "id": str(plex_track.ratingKey),
                 "title": plex_track.title,
                 "artist": plex_track.grandparentTitle,
-                "artist_art": plex_track.url(plex_track.grandparentArt),
+                "artist_art": plex_track.url(artist_art) if artist_art else None,
                 "album": plex_track.parentTitle,
-                "album_art": plex_track.url(plex_track.parentThumb),
+                "album_art": plex_track.url(album_art) if album_art else None,
                 "uri": self.get_plex_track_stream_url(plex_track)
                 }
 
