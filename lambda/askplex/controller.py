@@ -1350,19 +1350,9 @@ class Controller:
         if response is not None:
             return response
         
-        # Get the list of all playlists of music section
-        playlists = sorted({pl.title for pl in self.section.playlists()})
-
-        # Get the best match for the playlist string
-        playlist_best_match = self.best_match(playlist.value, playlists)
-        if playlist_best_match is None:
-            speak_output = data[prompts.PMS_PLAYLIST_SEARCH_EMPTY].format(playlist.value)
-            self.logger.error(speak_output)
-            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
-
         # Get the playlist object
         try:
-            playlist_obj = self.section.playlist(title=playlist_best_match)
+            playlist_obj = self.section.playlist(title=playlist.value)
             plex_track_list = playlist_obj.fetchItems(
                 f"{playlist_obj.key}/items", maxresults=config.PMS_DEFAULT_MAX_RESULTS
             )
