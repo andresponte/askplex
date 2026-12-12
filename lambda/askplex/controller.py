@@ -30,6 +30,13 @@ from . import prompts
 # Leave 100 KiB below DynamoDB's 400 KiB item limit for serialization overhead.
 DYNAMODB_SAFE_ITEM_SIZE_BYTES = 300 * 1024
 _DYNAMODB_TYPE_SERIALIZER = TypeSerializer()
+PERSISTENT_ATTRIBUTES_DIRTY_KEY = "_persistent_attributes_dirty"
+
+
+def mark_persistent_attributes_dirty(handler_input: HandlerInput) -> None:
+    handler_input.attributes_manager.request_attributes[
+        PERSISTENT_ATTRIBUTES_DIRTY_KEY
+    ] = True
 
 
 @lru_cache(maxsize=4096)
@@ -130,6 +137,15 @@ class Controller:
         self._persistent_attributes_size_bytes = None
 
 
+    def _set_persistent_value(self, attributes: Dict, key: str, value) -> bool:
+        if key in attributes and attributes[key] == value:
+            return False
+
+        attributes[key] = value
+        mark_persistent_attributes_dirty(self.handler_input)
+        return True
+
+
 #
 # Playlist utils
 #
@@ -145,7 +161,8 @@ class Controller:
         self.logger.debug('In add_track()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
-        playback_info.setdefault("playlist_truncated", False)
+        if "playlist_truncated" not in playback_info:
+            self._set_persistent_value(playback_info, "playlist_truncated", False)
 
         playlist_len = len(playback_info["playlist"])
         if self._persistent_attributes_size_bytes is None:
@@ -167,9 +184,10 @@ class Controller:
         if self._persistent_attributes_size_bytes + added_size > DYNAMODB_SAFE_ITEM_SIZE_BYTES:
             if not playback_info["playlist_truncated"]:
                 self.logger.warning("Playlist exceeds the safe DynamoDB item size; skipping tracks that do not fit")
-            playback_info["playlist_truncated"] = True
+                self._set_persistent_value(playback_info, "playlist_truncated", True)
             return
 
+        mark_persistent_attributes_dirty(self.handler_input)
         playback_info["playlist"][playlist_key] = track
         playback_info["play_order"].append(playlist_len)
         self._persistent_attributes_size_bytes += added_size
@@ -196,9 +214,9 @@ class Controller:
         index = (index + 1) % playlist_len
 
         if update_index:
-            playback_info["index"] = index
-            playback_info["offset_in_ms"] = 0
-            playback_info["playback_index_changed"] = True
+            self._set_persistent_value(playback_info, "index", index)
+            self._set_persistent_value(playback_info, "offset_in_ms", 0)
+            self._set_persistent_value(playback_info, "playback_index_changed", True)
 
         play_order = playback_info["play_order"]
         return playback_info["playlist"].get(str(play_order[index]))
@@ -224,9 +242,9 @@ class Controller:
 
         index = (index - 1) if index > 0 else (playlist_len - 1)
 
-        playback_info["index"] = index
-        playback_info["offset_in_ms"] = 0
-        playback_info["playback_index_changed"] = True
+        self._set_persistent_value(playback_info, "index", index)
+        self._set_persistent_value(playback_info, "offset_in_ms", 0)
+        self._set_persistent_value(playback_info, "playback_index_changed", True)
 
         play_order = playback_info["play_order"]
         return playback_info["playlist"].get(str(play_order[index]))
@@ -282,9 +300,9 @@ class Controller:
         else:
             index = playlist_index
 
-        playback_info["play_order"] = play_order
-        playback_info["index"] = index
-        playback_info["playback_index_changed"] = True
+        self._set_persistent_value(playback_info, "play_order", play_order)
+        self._set_persistent_value(playback_info, "index", index)
+        self._set_persistent_value(playback_info, "playback_index_changed", True)
 
 
     def clear_playlist(self) -> None:
@@ -304,15 +322,15 @@ class Controller:
         playback_setting = persistence_attr.get("playback_setting")
         playback_info = persistence_attr.get("playback_info")
 
-        playback_setting["shuffle"] = False
-        playback_setting["loop"] = False
+        self._set_persistent_value(playback_setting, "shuffle", False)
+        self._set_persistent_value(playback_setting, "loop", False)
 
-        playback_info["index"] = 0
-        playback_info["offset_in_ms"] = 0
-        playback_info["playback_index_changed"] = True
-        playback_info["playlist"] = {}
-        playback_info["play_order"] = []
-        playback_info["playlist_truncated"] = False
+        self._set_persistent_value(playback_info, "index", 0)
+        self._set_persistent_value(playback_info, "offset_in_ms", 0)
+        self._set_persistent_value(playback_info, "playback_index_changed", True)
+        self._set_persistent_value(playback_info, "playlist", {})
+        self._set_persistent_value(playback_info, "play_order", [])
+        self._set_persistent_value(playback_info, "playlist_truncated", False)
         self._persistent_attributes_size_bytes = None
 
 
@@ -374,10 +392,10 @@ class Controller:
 
         current_track = self.get_current_track()
 
-        playback_info['next_stream_enqueued'] = False
+        self._set_persistent_value(playback_info, "next_stream_enqueued", False)
 
         if current_track is None:
-            playback_info["in_playback_session"] = False
+            self._set_persistent_value(playback_info, "in_playback_session", False)
             return self.handler_input.response_builder.response
 
         directive = PlayDirective(play_behavior=PlayBehavior.REPLACE_ALL, audio_item=self.track_to_audio_item(current_track, int(playback_info["offset_in_ms"]), None))
@@ -399,10 +417,10 @@ class Controller:
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
 
-        playback_info["offset_in_ms"] = 0
+        self._set_persistent_value(playback_info, "offset_in_ms", 0)
 
         if self.get_current_track() is None:
-            playback_info["in_playback_session"] = False
+            self._set_persistent_value(playback_info, "in_playback_session", False)
             return self.handler_input.response_builder.response
 
         return self.resume_playback()
@@ -437,7 +455,7 @@ class Controller:
         playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
             "playback_info"
         )
-        playback_info["next_stream_enqueued"] = False
+        self._set_persistent_value(playback_info, "next_stream_enqueued", False)
 
         directive = PlayDirective(play_behavior=PlayBehavior.REPLACE_ALL, audio_item=self.track_to_audio_item(prevous_track, 0, None))
         self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
@@ -462,7 +480,7 @@ class Controller:
         playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
             "playback_info"
         )
-        playback_info["next_stream_enqueued"] = False
+        self._set_persistent_value(playback_info, "next_stream_enqueued", False)
 
         self.logger.debug(f'next_track: {next_track["title"]} by {next_track["artist"]}')
 
@@ -485,7 +503,7 @@ class Controller:
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_setting = persistence_attr.get("playback_setting")
 
-        playback_setting["loop"] = enable
+        self._set_persistent_value(playback_setting, "loop", enable)
 
         return self.handler_input.response_builder.response
 
@@ -564,7 +582,7 @@ class Controller:
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
 
-        playback_info["in_playback_session"] = True
+        self._set_persistent_value(playback_info, "in_playback_session", True)
 
         return self.handler_input.response_builder.response
 
@@ -584,7 +602,11 @@ class Controller:
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
 
-        playback_info["offset_in_ms"] = self.handler_input.request_envelope.request.offset_in_milliseconds
+        self._set_persistent_value(
+            playback_info,
+            "offset_in_ms",
+            self.handler_input.request_envelope.request.offset_in_milliseconds,
+        )
 
         return self.handler_input.response_builder.response
 
@@ -613,7 +635,7 @@ class Controller:
             return self.handler_input.response_builder.response
 
         current_track = self.get_current_track()
-        playback_info["next_stream_enqueued"] = True
+        self._set_persistent_value(playback_info, "next_stream_enqueued", True)
         self.logger.info(f'Queuing next track: {next_track["title"]} by {next_track["artist"]}')
 
         directive = PlayDirective(play_behavior=PlayBehavior.ENQUEUE, audio_item=self.track_to_audio_item(next_track, 0, current_track["id"]))
@@ -641,9 +663,9 @@ class Controller:
 
         # get next track just to update the index
         next_track = self.get_next_track(True)
-        playback_info["in_playback_session"] = False
-        playback_info["next_stream_enqueued"] = False
-        playback_info["offset_in_ms"] = 0
+        self._set_persistent_value(playback_info, "in_playback_session", False)
+        self._set_persistent_value(playback_info, "next_stream_enqueued", False)
+        self._set_persistent_value(playback_info, "offset_in_ms", 0)
 
         if next_track is None:
             return self.handler_input.response_builder.response
@@ -715,7 +737,7 @@ class Controller:
         self.logger.debug('In set_playlist_name()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
-        playback_info["playlist_name"] = name
+        self._set_persistent_value(playback_info, "playlist_name", name)
 
 
     def get_playing_message(self, playlist_name: str) -> str:

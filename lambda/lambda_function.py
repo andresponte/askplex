@@ -35,7 +35,6 @@ ddb_resource = boto3.resource('dynamodb', region_name=ddb_region)
 dynamodb_adapter = DynamoDbAdapter(table_name=ddb_table_name, create_table=False, dynamodb_resource=ddb_resource)
 
 DYNAMODB_SCHEMA = 0
-_PERSISTENT_ATTRIBUTES_SNAPSHOT_KEY = "_persistent_attributes_snapshot"
 
 
 class PersistenceSchemaError(ValueError):
@@ -251,7 +250,9 @@ class NoHandler(AbstractRequestHandler):
 
             player_controller = controller.Controller(logger, handler_input)
             player_controller.clear_playlist()
-            playback_info["in_playback_session"] = False
+            if playback_info.get("in_playback_session") is not False:
+                playback_info["in_playback_session"] = False
+                controller.mark_persistent_attributes_dirty(handler_input)
 
             session_attr["request"]="action"
             speak_output = data[prompts.SKILL_WELCOME_REPROMPT]
@@ -840,14 +841,14 @@ class LoadPersistenceAttributesRequestInterceptor(AbstractRequestInterceptor):
     def process(self, handler_input):
         # type: (HandlerInput) -> None
         persistence_attr = handler_input.attributes_manager.persistent_attributes
-        handler_input.attributes_manager.request_attributes[
-            _PERSISTENT_ATTRIBUTES_SNAPSHOT_KEY
-        ] = deepcopy(persistence_attr)
+        request_attributes = handler_input.attributes_manager.request_attributes
+        request_attributes[controller.PERSISTENT_ATTRIBUTES_DIRTY_KEY] = False
 
         defaults = _default_persistent_attributes()
         if not persistence_attr:
             persistence_attr.update(defaults)
             persistence_attr["schema"] = DYNAMODB_SCHEMA
+            controller.mark_persistent_attributes_dirty(handler_input)
             logger.debug("Controller's default settings loaded")
             return
 
@@ -856,6 +857,7 @@ class LoadPersistenceAttributesRequestInterceptor(AbstractRequestInterceptor):
             _merge_missing_defaults(migrated_attributes, defaults)
             migrated_attributes["schema"] = DYNAMODB_SCHEMA
             persistence_attr.update(migrated_attributes)
+            controller.mark_persistent_attributes_dirty(handler_input)
             logger.info(
                 "Migrated unversioned persistence attributes to schema %s",
                 DYNAMODB_SCHEMA,
@@ -904,16 +906,15 @@ class SavePersistenceAttributesResponseInterceptor(AbstractResponseInterceptor):
     def process(self, handler_input, response):
         # type: (HandlerInput, Response) -> None
         request_attributes = handler_input.attributes_manager.request_attributes
-        if _PERSISTENT_ATTRIBUTES_SNAPSHOT_KEY not in request_attributes:
+        dirty_key = controller.PERSISTENT_ATTRIBUTES_DIRTY_KEY
+        if dirty_key not in request_attributes:
             logger.warning(
-                "Persistent-attribute snapshot missing; skipping automatic save"
+                "Persistent-attribute dirty flag missing; skipping automatic save"
             )
             return
 
-        original_attributes = request_attributes.pop(
-            _PERSISTENT_ATTRIBUTES_SNAPSHOT_KEY
-        )
-        if original_attributes != handler_input.attributes_manager.persistent_attributes:
+        attributes_changed = request_attributes.pop(dirty_key)
+        if attributes_changed:
             handler_input.attributes_manager.save_persistent_attributes()
         else:
             logger.debug("Persistent attributes unchanged; skipping DynamoDB write")
