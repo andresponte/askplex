@@ -119,9 +119,12 @@ class LaunchRequestHandler(AbstractRequestHandler):
         # Check if there is a previous playback currently playing
         if playback_info.get("in_playback_session"):
             current_track = player_controller.get_current_track()
-            if current_track is not None:
-                player_activity = handler_input.request_envelope.context.audio_player.player_activity
-                player_token = handler_input.request_envelope.context.audio_player.token
+            audio_player = getattr(
+                handler_input.request_envelope.context, "audio_player", None
+            )
+            if current_track is not None and audio_player is not None:
+                player_activity = getattr(audio_player, "player_activity", None)
+                player_token = getattr(audio_player, "token", None)
                 current_track_id = current_track.get("id")
 
                 if player_activity == PlayerActivity.PLAYING and player_token == current_track_id:
@@ -587,9 +590,12 @@ class PlaybackSongDetailsHandler(AbstractRequestHandler):
             player_controller = controller.Controller(logger, handler_input)
             current_track = player_controller.get_current_track()
 
-            if current_track is not None:
-                player_activity = handler_input.request_envelope.context.audio_player.player_activity
-                player_token = handler_input.request_envelope.context.audio_player.token
+            audio_player = getattr(
+                handler_input.request_envelope.context, "audio_player", None
+            )
+            if current_track is not None and audio_player is not None:
+                player_activity = getattr(audio_player, "player_activity", None)
+                player_token = getattr(audio_player, "token", None)
                 current_track_id = current_track.get("id")
 
                 if player_activity == PlayerActivity.PLAYING and player_token == current_track_id:
