@@ -31,6 +31,7 @@ from . import prompts
 DYNAMODB_SAFE_ITEM_SIZE_BYTES = 300 * 1024
 _DYNAMODB_TYPE_SERIALIZER = TypeSerializer()
 PERSISTENT_ATTRIBUTES_DIRTY_KEY = "_persistent_attributes_dirty"
+PREVIOUS_TRACK_RESTART_THRESHOLD_MS = 3000
 
 
 def mark_persistent_attributes_dirty(handler_input: HandlerInput) -> None:
@@ -440,24 +441,40 @@ class Controller:
 
     def previous_playback (self) -> Response:
         """
-        Handles the previous track command.
+        Handles the previous track command, restarting the current track when
+        playback has passed the restart threshold or no previous track exists.
         Returns:
-            Response: The response object with the play directive and the previous track
-            in audio item format. If there are no more tracks, the response object is empty.
+            Response: The response object with a play directive for the selected track.
         """
 
         self.logger.debug('In previous_playback()')
 
-        prevous_track = self.get_prevous_track()
-        if prevous_track == None:
-            return self.handler_input.response_builder.response
-
         playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
             "playback_info"
         )
+        request_envelope = self.handler_input.request_envelope
+        current_offset = getattr(
+            request_envelope.request, "offset_in_milliseconds", None
+        )
+        if not isinstance(current_offset, int):
+            audio_player = getattr(request_envelope.context, "audio_player", None)
+            current_offset = getattr(audio_player, "offset_in_milliseconds", None)
+        if not isinstance(current_offset, int):
+            current_offset = playback_info.get("offset_in_ms", 0)
+
+        if int(current_offset) > PREVIOUS_TRACK_RESTART_THRESHOLD_MS:
+            return self.start_playback()
+
+        previous_track = self.get_prevous_track()
+        if previous_track is None:
+            return self.start_playback()
+
         self._set_persistent_value(playback_info, "next_stream_enqueued", False)
 
-        directive = PlayDirective(play_behavior=PlayBehavior.REPLACE_ALL, audio_item=self.track_to_audio_item(prevous_track, 0, None))
+        directive = PlayDirective(
+            play_behavior=PlayBehavior.REPLACE_ALL,
+            audio_item=self.track_to_audio_item(previous_track, 0, None),
+        )
         self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
 
         return self.handler_input.response_builder.response
