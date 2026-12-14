@@ -1,7 +1,10 @@
-import logging
-import sys
 import json
+import logging
 import os
+import sys
+from copy import deepcopy
+from pathlib import Path
+
 import boto3
 from urllib.parse import urlsplit
 
@@ -19,6 +22,13 @@ from askplex import prompts
 from askplex import controller
 
 
+_LANGUAGE_STRINGS_PATH = (
+    Path(__file__).resolve().parent / "askplex" / "language_strings.json"
+)
+with _LANGUAGE_STRINGS_PATH.open(encoding="utf-8") as language_prompts:
+    _LANGUAGE_DATA = json.load(language_prompts)
+
+
 # Setup Logging
 logger = logging.getLogger(__name__)
 logger.setLevel(config.SKILL_LOG_LEVEL)
@@ -34,6 +44,51 @@ ddb_resource = boto3.resource('dynamodb', region_name=ddb_region)
 dynamodb_adapter = DynamoDbAdapter(table_name=ddb_table_name, create_table=False, dynamodb_resource=ddb_resource)
 
 DYNAMODB_SCHEMA = 0
+
+
+class PersistenceSchemaError(ValueError):
+    """Raised when persisted data cannot be safely interpreted or migrated."""
+
+
+def _default_persistent_attributes():
+    return {
+        "pms_settings": {
+            "max_results": config.PMS_DEFAULT_MAX_RESULTS,
+            "section_name": config.PMS_DEFAULT_SECTION_NAME,
+        },
+        "playback_setting": {
+            "loop": False,
+            "shuffle": False,
+        },
+        "playback_info": {
+            "playlist": {},
+            "playlist_name": "",
+            "play_order": [],
+            "index": 0,
+            "offset_in_ms": 0,
+            "playback_index_changed": False,
+            "next_stream_enqueued": False,
+            "in_playback_session": False,
+            "artist_radio_started": False,
+            "playlist_truncated": False,
+        },
+    }
+
+
+def _merge_missing_defaults(attributes, defaults, path=""):
+    for key, default_value in defaults.items():
+        attribute_path = f"{path}.{key}" if path else key
+        if key not in attributes:
+            attributes[key] = deepcopy(default_value)
+        elif isinstance(default_value, dict):
+            current_value = attributes[key]
+            if not isinstance(current_value, dict):
+                raise PersistenceSchemaError(
+                    f"Cannot migrate persisted attribute {attribute_path!r}: "
+                    "expected a map"
+                )
+            _merge_missing_defaults(current_value, default_value, attribute_path)
+
 
 logger.info('Starting AskPlex...')
 
@@ -121,10 +176,12 @@ class LaunchRequestHandler(AbstractRequestHandler):
         # Check if there is a previous playback currently playing
         if playback_info.get("in_playback_session"):
             current_track = player_controller.get_current_track()
-            audio_player = handler_input.request_envelope.context.audio_player
+            audio_player = getattr(
+                handler_input.request_envelope.context, "audio_player", None
+            )
             if current_track is not None and audio_player is not None:
-                player_activity = audio_player.player_activity
-                player_token = audio_player.token
+                player_activity = getattr(audio_player, "player_activity", None)
+                player_token = getattr(audio_player, "token", None)
                 current_track_id = current_track.get("id")
 
                 if player_activity == PlayerActivity.PLAYING and player_token == current_track_id:
@@ -211,7 +268,9 @@ class NoHandler(AbstractRequestHandler):
 
             player_controller = controller.Controller(logger, handler_input)
             player_controller.clear_playlist()
-            playback_info["in_playback_session"] = False
+            if playback_info.get("in_playback_session") is not False:
+                playback_info["in_playback_session"] = False
+                controller.mark_persistent_attributes_dirty(handler_input)
 
             session_attr["request"]="action"
             speak_output = data[prompts.SKILL_WELCOME_REPROMPT]
@@ -274,6 +333,8 @@ class ResumePlaybackHandler(AbstractRequestHandler):
             player_controller = controller.Controller(logger, handler_input)
             return player_controller.resume_playback()
 
+        return handler_input.response_builder.response
+
 
 class StartOverPlaybackHandler(AbstractRequestHandler):
     """
@@ -296,6 +357,8 @@ class StartOverPlaybackHandler(AbstractRequestHandler):
         if playback_info.get("in_playback_session"):
             player_controller = controller.Controller(logger, handler_input)
             return player_controller.start_playback()
+
+        return handler_input.response_builder.response
 
 
 class PausePlaybackHandler(AbstractRequestHandler):
@@ -599,9 +662,12 @@ class PlaybackSongDetailsHandler(AbstractRequestHandler):
             player_controller = controller.Controller(logger, handler_input)
             current_track = player_controller.get_current_track()
 
-            if current_track is not None:
-                player_activity = handler_input.request_envelope.context.audio_player.player_activity
-                player_token = handler_input.request_envelope.context.audio_player.token
+            audio_player = getattr(
+                handler_input.request_envelope.context, "audio_player", None
+            )
+            if current_track is not None and audio_player is not None:
+                player_activity = getattr(audio_player, "player_activity", None)
+                player_token = getattr(audio_player, "token", None)
                 current_track_id = current_track.get("id")
 
                 if player_activity == PlayerActivity.PLAYING and player_token == current_track_id:
@@ -757,20 +823,17 @@ class LocalizationInterceptor(AbstractRequestInterceptor):
     """
 
     def process(self, handler_input):
-        locale = handler_input.request_envelope.request.locale
+        locale = getattr(handler_input.request_envelope.request, "locale", None)
+        if not isinstance(locale, str) or not locale:
+            locale = "en-US"
         logger.info("Locale is: {}".format(locale))
         
-        # localized strings stored in language_strings.json
-        with open("askplex/language_strings.json", encoding="utf-8") as language_prompts:
-            language_data = json.load(language_prompts)
-        # set default translation data to broader translation
-        
-        # if a more specialized translation exists, then select it otherwise try with the more generic as a fallback
-        # example: "fr-CA" will pick "fr-CA" translation if exists, otherwise will try with "fr"
-        if locale in language_data:
-            data = language_data[locale]
-        else: 
-            data = language_data[locale[:2]]
+        data = _LANGUAGE_DATA.get(locale)
+        if data is None:
+            language = locale.split("-", 1)[0].lower()
+            data = _LANGUAGE_DATA.get(language)
+        if data is None:
+            data = _LANGUAGE_DATA["en"]
 
         handler_input.attributes_manager.request_attributes["_"] = data
 
@@ -784,8 +847,8 @@ class RequestLogger(AbstractRequestInterceptor):
 
     def process(self, handler_input):
         # type: (HandlerInput) -> None
-        logger.debug("Alexa Request: {}".format(
-            handler_input.request_envelope.request))
+        request = handler_input.request_envelope.request
+        logger.debug("Alexa Request received (type=%s)", type(request).__name__)
 
 
 class LoadPersistenceAttributesRequestInterceptor(AbstractRequestInterceptor):
@@ -798,42 +861,55 @@ class LoadPersistenceAttributesRequestInterceptor(AbstractRequestInterceptor):
     def process(self, handler_input):
         # type: (HandlerInput) -> None
         persistence_attr = handler_input.attributes_manager.persistent_attributes
+        request_attributes = handler_input.attributes_manager.request_attributes
+        request_attributes[controller.PERSISTENT_ATTRIBUTES_DIRTY_KEY] = False
 
-        if len(persistence_attr) == 0:
-            defaults = True
-        else:
-            schema = persistence_attr.get("schema")
-            if schema is None:
-                defaults = True
-            else:
-                if int(schema) == DYNAMODB_SCHEMA:
-                    defaults = False
-                else:
-                    defaults = True
-
-        if defaults:
-            # Set the default values
+        defaults = _default_persistent_attributes()
+        if not persistence_attr:
+            persistence_attr.update(defaults)
             persistence_attr["schema"] = DYNAMODB_SCHEMA
-            persistence_attr["pms_settings"] = {
-                "max_results": config.PMS_DEFAULT_MAX_RESULTS,
-                "section_name": config.PMS_DEFAULT_SECTION_NAME
-            }
-            persistence_attr["playback_setting"] = {
-                "loop": False,
-                "shuffle": False
-            }
-            persistence_attr["playback_info"] = {
-                "playlist": {},
-                "playlist_name": "",
-                "play_order": [],
-                "index": 0,
-                "offset_in_ms": 0,
-                "playback_index_changed": False,
-                "next_stream_enqueued": False,
-                "in_playback_session": False,
-                "artist_radio_started": False,
-            }
-            logger.debug(f"Controller's default settings loaded")
+            controller.mark_persistent_attributes_dirty(handler_input)
+            logger.debug("Controller's default settings loaded")
+            return
+
+        if "schema" not in persistence_attr:
+            migrated_attributes = deepcopy(persistence_attr)
+            _merge_missing_defaults(migrated_attributes, defaults)
+            controller.strip_plex_tokens_from_playlist(
+                migrated_attributes["playback_info"]["playlist"]
+            )
+            migrated_attributes["schema"] = DYNAMODB_SCHEMA
+            persistence_attr.update(migrated_attributes)
+            controller.mark_persistent_attributes_dirty(handler_input)
+            logger.info(
+                "Migrated unversioned persistence attributes to schema %s",
+                DYNAMODB_SCHEMA,
+            )
+            return
+
+        schema = persistence_attr["schema"]
+        try:
+            schema_version = int(schema)
+        except (TypeError, ValueError, OverflowError) as exception:
+            raise PersistenceSchemaError(
+                f"Invalid persistence schema {schema!r}"
+            ) from exception
+
+        is_supported_schema = (
+            not isinstance(schema, bool)
+            and schema_version == DYNAMODB_SCHEMA
+            and (isinstance(schema, str) or schema == schema_version)
+        )
+        if not is_supported_schema:
+            raise PersistenceSchemaError(
+                f"Unsupported persistence schema {schema!r}; "
+                f"expected {DYNAMODB_SCHEMA}"
+            )
+
+        playback_info = persistence_attr.get("playback_info", {})
+        playlist = playback_info.get("playlist", {})
+        if controller.strip_plex_tokens_from_playlist(playlist):
+            controller.mark_persistent_attributes_dirty(handler_input)
 
 
 class ResponseLogger(AbstractResponseInterceptor):
@@ -895,7 +971,19 @@ class SavePersistenceAttributesResponseInterceptor(AbstractResponseInterceptor):
 
     def process(self, handler_input, response):
         # type: (HandlerInput, Response) -> None
-        handler_input.attributes_manager.save_persistent_attributes()
+        request_attributes = handler_input.attributes_manager.request_attributes
+        dirty_key = controller.PERSISTENT_ATTRIBUTES_DIRTY_KEY
+        if dirty_key not in request_attributes:
+            logger.warning(
+                "Persistent-attribute dirty flag missing; skipping automatic save"
+            )
+            return
+
+        attributes_changed = request_attributes.pop(dirty_key)
+        if attributes_changed:
+            handler_input.attributes_manager.save_persistent_attributes()
+        else:
+            logger.debug("Persistent attributes unchanged; skipping DynamoDB write")
 
 
 # Create custom skill

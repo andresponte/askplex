@@ -44,10 +44,6 @@
           "samples": []
         },
         {
-          "name": "AMAZON.RepeatIntent",
-          "samples": []
-        },
-        {
           "name": "AMAZON.LoopOffIntent",
           "samples": []
         },

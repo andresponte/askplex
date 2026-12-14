@@ -1,11 +1,14 @@
 import json
 import random
+from datetime import datetime
+from functools import lru_cache
+from logging import Logger
+from typing import List, Dict, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
 import unidecode
 
 from copy import deepcopy
-from typing import List, Dict
-from logging import Logger
-
 from boto3.dynamodb.types import TypeSerializer
 from ask_sdk_model import Response
 from ask_sdk_model.interfaces.audioplayer import AudioItem, Stream, AudioItemMetadata, PlayDirective, PlayBehavior, StopDirective
@@ -13,11 +16,10 @@ from ask_sdk_model.interfaces import display
 from ask_sdk_core.handler_input import HandlerInput
 from ask_sdk_core.utils import get_slot_value_v2
 
-from requests.exceptions import RequestException
-from datetime import datetime
 from number_parser import parse
-from urllib.parse import urlsplit, urlunsplit
-from plexapi.audio import Artist, Track
+from number_parser.parser import SUPPORTED_LANGUAGES
+from plexapi.audio import Album, Artist, Track
+from requests.exceptions import RequestException
 from plexapi.playqueue import PlayQueue
 from plexapi.server import PlexServer
 from plexapi.exceptions import NotFound, PlexApiException
@@ -27,24 +29,83 @@ from rapidfuzz import process, fuzz
 from . import config
 from . import prompts
 
-DYNAMODB_SAFE_ITEM_SIZE_BYTES = 300 * 1024
 ARTIST_RADIO_AUTOPLAY_CANDIDATE_LIMIT = 5
 ARTIST_RADIO_RECENT_TRACK_IDS_LIMIT = 50
 
 
-def _estimate_dynamodb_serialized_size(attributes: Dict) -> int:
-    serializer = TypeSerializer()
-    serialized_attributes = {
-        key: serializer.serialize(value) for key, value in attributes.items()
-    }
-    return len(
-        json.dumps(
-            serialized_attributes,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
+# Leave 100 KiB below DynamoDB's 400 KiB item limit for serialization overhead.
+DYNAMODB_SAFE_ITEM_SIZE_BYTES = 300 * 1024
+_DYNAMODB_TYPE_SERIALIZER = TypeSerializer()
+PERSISTENT_ATTRIBUTES_DIRTY_KEY = "_persistent_attributes_dirty"
+PREVIOUS_TRACK_RESTART_THRESHOLD_MS = 3000
+PLEX_TOKEN_QUERY_PARAM = "X-Plex-Token"
+PERSISTED_TRACK_URL_FIELDS = ("uri", "artist_art", "album_art")
+
+
+def strip_plex_token_from_url(url: Optional[str]) -> Optional[str]:
+    if url is None:
+        return None
+
+    url_parts = urlsplit(url)
+    query = parse_qsl(url_parts.query, keep_blank_values=True)
+    sanitized_query = [
+        (key, value)
+        for key, value in query
+        if key.casefold() != PLEX_TOKEN_QUERY_PARAM.casefold()
+    ]
+    if sanitized_query == query:
+        return url
+
+    return urlunsplit(
+        url_parts._replace(query=urlencode(sanitized_query, doseq=True))
     )
 
+
+def add_plex_token_to_url(url: Optional[str]) -> Optional[str]:
+    url = strip_plex_token_from_url(url)
+    if url is None or not config.PMS_SERVER_TOKEN:
+        return url
+
+    url_parts = urlsplit(url)
+    query = parse_qsl(url_parts.query, keep_blank_values=True)
+    query.append((PLEX_TOKEN_QUERY_PARAM, config.PMS_SERVER_TOKEN))
+    return urlunsplit(url_parts._replace(query=urlencode(query, doseq=True)))
+
+
+def strip_plex_tokens_from_playlist(playlist: Dict) -> bool:
+    changes = []
+    for track in playlist.values():
+        for field in PERSISTED_TRACK_URL_FIELDS:
+            url = track.get(field)
+            sanitized_url = strip_plex_token_from_url(url)
+            if sanitized_url != url:
+                changes.append((track, field, sanitized_url))
+
+    for track, field, sanitized_url in changes:
+        track[field] = sanitized_url
+
+    return bool(changes)
+
+
+def mark_persistent_attributes_dirty(handler_input: HandlerInput) -> None:
+    handler_input.attributes_manager.request_attributes[
+        PERSISTENT_ATTRIBUTES_DIRTY_KEY
+    ] = True
+
+
+@lru_cache(maxsize=4096)
+def _normalize_text_cached(text: str, lang: str) -> str:
+    text = unidecode.unidecode(text.lower())
+    text = parse(text, language="en")
+    if lang in SUPPORTED_LANGUAGES and lang != "en":
+        text = parse(text, language=lang)
+    return text.strip()
+
+
+def _estimate_dynamodb_serialized_size(value: object) -> int:
+    serialized_value = _DYNAMODB_TYPE_SERIALIZER.serialize(value)
+    serialized_json = json.dumps(serialized_value, ensure_ascii=False, separators=(",", ":"))
+    return len(serialized_json.encode("utf-8"))
 
 class Controller:
     """
@@ -127,6 +188,16 @@ class Controller:
 
         self.handler_input = handler_input
         """handler_input"""
+        self._persistent_attributes_size_bytes = None
+
+
+    def _set_persistent_value(self, attributes: Dict, key: str, value) -> bool:
+        if key in attributes and attributes[key] == value:
+            return False
+
+        attributes[key] = value
+        mark_persistent_attributes_dirty(self.handler_input)
+        return True
 
 
 #
@@ -144,11 +215,40 @@ class Controller:
         self.logger.debug('In add_track()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
+        for field in PERSISTED_TRACK_URL_FIELDS:
+            if field in track:
+                track[field] = strip_plex_token_from_url(track[field])
+
+        if "playlist_truncated" not in playback_info:
+            self._set_persistent_value(playback_info, "playlist_truncated", False)
 
         playlist_len = len(playback_info["playlist"])
+        if self._persistent_attributes_size_bytes is None:
+            self._persistent_attributes_size_bytes = _estimate_dynamodb_serialized_size(
+                persistence_attr
+            )
 
-        playback_info["playlist"][str(playlist_len)] = track
+        playlist_key = str(playlist_len)
+        playlist_entry_size = len(json.dumps(
+            playlist_key, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")) + 1 + _estimate_dynamodb_serialized_size(track)
+        if playlist_len:
+            playlist_entry_size += 1
+        play_order_entry_size = _estimate_dynamodb_serialized_size(playlist_len)
+        if playback_info["play_order"]:
+            play_order_entry_size += 1
+
+        added_size = playlist_entry_size + play_order_entry_size
+        if self._persistent_attributes_size_bytes + added_size > DYNAMODB_SAFE_ITEM_SIZE_BYTES:
+            if not playback_info["playlist_truncated"]:
+                self.logger.warning("Playlist exceeds the safe DynamoDB item size; skipping tracks that do not fit")
+                self._set_persistent_value(playback_info, "playlist_truncated", True)
+            return
+
+        mark_persistent_attributes_dirty(self.handler_input)
+        playback_info["playlist"][playlist_key] = track
         playback_info["play_order"].append(playlist_len)
+        self._persistent_attributes_size_bytes += added_size
 
 
     def get_next_track(self, update_index: bool) -> Dict:
@@ -172,9 +272,9 @@ class Controller:
         index = (index + 1) % playlist_len
 
         if update_index:
-            playback_info["index"] = index
-            playback_info["offset_in_ms"] = 0
-            playback_info["playback_index_changed"] = True
+            self._set_persistent_value(playback_info, "index", index)
+            self._set_persistent_value(playback_info, "offset_in_ms", 0)
+            self._set_persistent_value(playback_info, "playback_index_changed", True)
 
         play_order = playback_info["play_order"]
         return playback_info["playlist"].get(str(play_order[index]))
@@ -200,9 +300,9 @@ class Controller:
 
         index = (index - 1) if index > 0 else (playlist_len - 1)
 
-        playback_info["index"] = index
-        playback_info["offset_in_ms"] = 0
-        playback_info["playback_index_changed"] = True
+        self._set_persistent_value(playback_info, "index", index)
+        self._set_persistent_value(playback_info, "offset_in_ms", 0)
+        self._set_persistent_value(playback_info, "playback_index_changed", True)
 
         play_order = playback_info["play_order"]
         return playback_info["playlist"].get(str(play_order[index]))
@@ -247,8 +347,12 @@ class Controller:
         for index, playlist_index in enumerate(play_order):
             track = playlist.get(str(playlist_index))
             if track and str(track.get("id")) == token:
-                playback_info["index"] = index
-                playback_info["playback_index_changed"] = True
+                self._set_persistent_value(playback_info, "index", index)
+                self._set_persistent_value(
+                    playback_info,
+                    "playback_index_changed",
+                    True,
+                )
                 return True
 
         return False
@@ -260,7 +364,11 @@ class Controller:
         )
         current_track = self.get_current_track()
         if current_track and current_track.get("artist_radio_track"):
-            playback_info["artist_radio_started"] = True
+            self._set_persistent_value(
+                playback_info,
+                "artist_radio_started",
+                True,
+            )
 
 
     def shuffle_play_order(self, shuffle: bool) -> None:
@@ -287,16 +395,16 @@ class Controller:
         play_order = [l for l in range(0, playlist_len)]
 
         if shuffle:
-            play_order.pop(index)
+            play_order.pop(playlist_index)
             random.shuffle(play_order)
-            play_order.insert(0, index)
+            play_order.insert(0, playlist_index)
             index = 0
         else:
             index = playlist_index
 
-        playback_info["play_order"] = play_order
-        playback_info["index"] = index
-        playback_info["playback_index_changed"] = True
+        self._set_persistent_value(playback_info, "play_order", play_order)
+        self._set_persistent_value(playback_info, "index", index)
+        self._set_persistent_value(playback_info, "playback_index_changed", True)
 
 
     def clear_playlist(self) -> None:
@@ -316,18 +424,20 @@ class Controller:
         playback_setting = persistence_attr.get("playback_setting")
         playback_info = persistence_attr.get("playback_info")
 
-        playback_setting["shuffle"] = False
-        playback_setting["loop"] = False
+        self._set_persistent_value(playback_setting, "shuffle", False)
+        self._set_persistent_value(playback_setting, "loop", False)
 
-        playback_info["index"] = 0
-        playback_info["offset_in_ms"] = 0
-        playback_info["playback_index_changed"] = True
-        playback_info["playlist"] = {}
-        playback_info["play_order"] = []
+        self._set_persistent_value(playback_info, "index", 0)
+        self._set_persistent_value(playback_info, "offset_in_ms", 0)
+        self._set_persistent_value(playback_info, "playback_index_changed", True)
+        self._set_persistent_value(playback_info, "playlist", {})
+        self._set_persistent_value(playback_info, "play_order", [])
+        self._set_persistent_value(playback_info, "playlist_truncated", False)
         playback_info.pop("artist_radio_anchor_id", None)
         playback_info.pop("artist_radio_last_seed", None)
         playback_info.pop("artist_radio_recent_ids", None)
-        playback_info["artist_radio_started"] = False
+        self._set_persistent_value(playback_info, "artist_radio_started", False)
+        self._persistent_attributes_size_bytes = None
 
 
 #
@@ -355,7 +465,7 @@ class Controller:
                 content_description = track["album"],
                 sources=[
                     display.ImageInstance(
-                        url=track["album_art"]
+                        url=add_plex_token_to_url(track["album_art"])
                     )
                 ]
             )
@@ -364,12 +474,17 @@ class Controller:
                 content_description = track["artist"],
                 sources = [
                     display.ImageInstance(
-                        url = track["artist_art"]
+                        url = add_plex_token_to_url(track["artist_art"])
                     )
                 ]
             )
 
-        stream = Stream(token=track["id"], url=track["uri"], offset_in_milliseconds=offset, expected_previous_token=previous_token)
+        stream = Stream(
+            token=track["id"],
+            url=add_plex_token_to_url(track["uri"]),
+            offset_in_milliseconds=offset,
+            expected_previous_token=previous_token,
+        )
         return AudioItem(stream=stream, metadata=metadata)
 
 
@@ -394,8 +509,11 @@ class Controller:
 
         current_track = self.get_current_track()
 
-        playback_info['next_stream_enqueued'] = False
+        self._set_persistent_value(playback_info, "next_stream_enqueued", False)
 
+        if current_track is None:
+            self._set_persistent_value(playback_info, "in_playback_session", False)
+            return self.handler_input.response_builder.response
 
         directive = PlayDirective(play_behavior=PlayBehavior.REPLACE_ALL, audio_item=self.track_to_audio_item(current_track, int(playback_info["offset_in_ms"]), None))
         self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
@@ -416,7 +534,11 @@ class Controller:
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
 
-        playback_info["offset_in_ms"] = 0
+        self._set_persistent_value(playback_info, "offset_in_ms", 0)
+
+        if self.get_current_track() is None:
+            self._set_persistent_value(playback_info, "in_playback_session", False)
+            return self.handler_input.response_builder.response
 
         return self.resume_playback()
 
@@ -435,19 +557,40 @@ class Controller:
 
     def previous_playback (self) -> Response:
         """
-        Handles the previous track command.
+        Handles the previous track command, restarting the current track when
+        playback has passed the restart threshold or no previous track exists.
         Returns:
-            Response: The response object with the play directive and the previous track
-            in audio item format. If there are no more tracks, the response object is empty.
+            Response: The response object with a play directive for the selected track.
         """
 
         self.logger.debug('In previous_playback()')
 
-        prevous_track = self.get_prevous_track()
-        if prevous_track == None:
-            return self.handler_input.response_builder.response
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
+        request_envelope = self.handler_input.request_envelope
+        current_offset = getattr(
+            request_envelope.request, "offset_in_milliseconds", None
+        )
+        if not isinstance(current_offset, int):
+            audio_player = getattr(request_envelope.context, "audio_player", None)
+            current_offset = getattr(audio_player, "offset_in_milliseconds", None)
+        if not isinstance(current_offset, int):
+            current_offset = playback_info.get("offset_in_ms", 0)
 
-        directive = PlayDirective(play_behavior=PlayBehavior.REPLACE_ALL, audio_item=self.track_to_audio_item(prevous_track, 0, None))
+        if int(current_offset) > PREVIOUS_TRACK_RESTART_THRESHOLD_MS:
+            return self.start_playback()
+
+        previous_track = self.get_prevous_track()
+        if previous_track is None:
+            return self.start_playback()
+
+        self._set_persistent_value(playback_info, "next_stream_enqueued", False)
+
+        directive = PlayDirective(
+            play_behavior=PlayBehavior.REPLACE_ALL,
+            audio_item=self.track_to_audio_item(previous_track, 0, None),
+        )
         self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
 
         return self.handler_input.response_builder.response
@@ -466,6 +609,11 @@ class Controller:
         next_track = self.get_next_track(True)
         if next_track == None:
             return self.handler_input.response_builder.response
+
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
+        self._set_persistent_value(playback_info, "next_stream_enqueued", False)
 
         self.logger.debug(f'next_track: {next_track["title"]} by {next_track["artist"]}')
 
@@ -488,7 +636,7 @@ class Controller:
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_setting = persistence_attr.get("playback_setting")
 
-        playback_setting["loop"] = enable
+        self._set_persistent_value(playback_setting, "loop", enable)
 
         return self.handler_input.response_builder.response
 
@@ -538,6 +686,56 @@ class Controller:
 #
 # Playback events
 #
+    def _is_current_playback_event(self) -> bool:
+        request = self.handler_input.request_envelope.request
+        event_token = getattr(request, "token", None)
+        if not isinstance(event_token, str) or not event_token:
+            self.logger.debug(
+                "Processing AudioPlayer event without a usable track token"
+            )
+            return True
+
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
+        playlist = playback_info["playlist"]
+        play_order = playback_info["play_order"]
+        current_index = int(playback_info["index"])
+        current_track = self.get_current_track()
+
+        matching_index = None
+        search_ranges = [range(max(0, current_index), len(play_order))]
+        if self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_setting", {}
+        ).get("loop"):
+            search_ranges.append(range(0, max(0, current_index)))
+
+        for indices in search_ranges:
+            for index in indices:
+                track = playlist.get(str(play_order[index]))
+                if track and str(track.get("id")) == event_token:
+                    matching_index = index
+                    break
+            if matching_index is not None:
+                break
+
+        if matching_index is None:
+            self.logger.debug(
+                "Ignoring stale AudioPlayer event token %r; current track token is %r",
+                event_token,
+                current_track.get("id") if current_track else None,
+            )
+            return False
+
+        self._set_persistent_value(playback_info, "index", matching_index)
+        self._set_persistent_value(
+            playback_info,
+            "playback_index_changed",
+            True,
+        )
+        return True
+
+
     def playback_started (self) -> Response:
         """
         Handles the event when playback is started.
@@ -547,13 +745,16 @@ class Controller:
         """
 
         self.logger.debug('In playback_started()')
+        if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
+
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
         request = self.handler_input.request_envelope.request
 
         self._sync_playback_index_with_token(request.token)
         self._mark_artist_radio_started()
-        playback_info["in_playback_session"] = True
+        self._set_persistent_value(playback_info, "in_playback_session", True)
 
         return self.handler_input.response_builder.response
 
@@ -567,14 +768,21 @@ class Controller:
         """
 
         self.logger.debug('In playback_stopped()')
+        if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
+
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
         request = self.handler_input.request_envelope.request
 
         self._sync_playback_index_with_token(request.token)
         self._mark_artist_radio_started()
-        playback_info["offset_in_ms"] = request.offset_in_milliseconds
-        playback_info["in_playback_session"] = True
+        self._set_persistent_value(
+            playback_info,
+            "offset_in_ms",
+            request.offset_in_milliseconds,
+        )
+        self._set_persistent_value(playback_info, "in_playback_session", True)
 
         return self.handler_input.response_builder.response
 
@@ -590,6 +798,9 @@ class Controller:
         """
 
         self.logger.debug('In playback_nearly_finished()')
+        if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
+
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
         request = self.handler_input.request_envelope.request
@@ -605,7 +816,7 @@ class Controller:
         next_track = self.get_next_track(False)
         if next_track is not None:
             current_track = self.get_current_track()
-            playback_info["next_stream_enqueued"] = True
+            self._set_persistent_value(playback_info, "next_stream_enqueued", True)
             self.logger.info(f'Queuing next track: {next_track["title"]} by {next_track["artist"]}')
 
             directive = PlayDirective(play_behavior=PlayBehavior.ENQUEUE, audio_item=self.track_to_audio_item(next_track, 0, current_track["id"]))
@@ -632,7 +843,7 @@ class Controller:
             )
             return self.handler_input.response_builder.response
 
-        playback_info["artist_radio_last_seed"] = seed_id
+        self._set_persistent_value(playback_info, "artist_radio_last_seed", seed_id)
         lookup_stage = "connect to Plex"
         try:
             self.plex_server = PlexServer(config.PMS_SERVER_URL, config.PMS_SERVER_TOKEN)
@@ -662,7 +873,11 @@ class Controller:
                         seed_id,
                     )
                     return self.handler_input.response_builder.response
-                playback_info["artist_radio_anchor_id"] = str(artist_radio_anchor_id)
+                self._set_persistent_value(
+                    playback_info,
+                    "artist_radio_anchor_id",
+                    str(artist_radio_anchor_id),
+                )
 
             lookup_stage = "request artist station"
             artist_station = artist.station()
@@ -721,6 +936,9 @@ class Controller:
             try:
                 track = self._plex_track_to_dict(station_track)
                 track["artist_radio_track"] = True
+                for field in PERSISTED_TRACK_URL_FIELDS:
+                    if field in track:
+                        track[field] = strip_plex_token_from_url(track[field])
             except (PlexApiException, RequestException, ValueError, TypeError, AttributeError, IndexError) as exception:
                 self.logger.warning(
                     "Could not prepare artist radio track for seed %s (%s)",
@@ -760,9 +978,9 @@ class Controller:
             next_track["title"],
             next_track["artist"],
         )
+        self._set_persistent_value(playback_info, "next_stream_enqueued", True)
 
         directive = PlayDirective(play_behavior=PlayBehavior.ENQUEUE, audio_item=self.track_to_audio_item(next_track, 0, current_track["id"]))
-        playback_info["next_stream_enqueued"] = True
         self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
 
         return self.handler_input.response_builder.response
@@ -792,7 +1010,12 @@ class Controller:
                         "artist_radio_recent_ids",
                     ):
                         if key in candidate_info:
-                            playback_info[key] = candidate_info[key]
+                            self._set_persistent_value(
+                                playback_info,
+                                key,
+                                candidate_info[key],
+                            )
+                    self._persistent_attributes_size_bytes = None
                     return True
 
                 if not self._prune_oldest_played_track(
@@ -872,6 +1095,9 @@ class Controller:
         """
 
         self.logger.debug('In playback_finished()')
+        if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
+
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
         request = self.handler_input.request_envelope.request
@@ -880,9 +1106,12 @@ class Controller:
 
         # get next track just to update the index
         next_track = self.get_next_track(True)
-        playback_info["in_playback_session"] = False
-        playback_info["next_stream_enqueued"] = False
-        playback_info["offset_in_ms"] = 0
+        self._set_persistent_value(playback_info, "in_playback_session", False)
+        self._set_persistent_value(playback_info, "next_stream_enqueued", False)
+        self._set_persistent_value(playback_info, "offset_in_ms", 0)
+
+        if next_track is None:
+            return self.handler_input.response_builder.response
 
         if next_track is not None:
             self.logger.info(f'Next track: {next_track["title"]} by {next_track["artist"]} updated')
@@ -899,7 +1128,8 @@ class Controller:
         """
 
         self.logger.debug('In playback_failed()')
-        persistence_attr = self.handler_input.attributes_manager.persistent_attributes
+        if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
 
         return self.next_playback()
 
@@ -922,12 +1152,13 @@ class Controller:
 
         # get localization data
         data = self.handler_input.attributes_manager.request_attributes["_"]
+        section_name = config.PMS_DEFAULT_SECTION_NAME
 
         try:
             self.plex_server = PlexServer(config.PMS_SERVER_URL, config.PMS_SERVER_TOKEN)
-            self.section = self.plex_server.library.section(config.PMS_DEFAULT_SECTION_NAME)
+            self.section = self.plex_server.library.section(section_name)
         except NotFound  as exception:
-            speak_output = data[prompts.PMS_SECTION_NOT_FOUND]
+            speak_output = data[prompts.PMS_SECTION_NOT_FOUND].format(section_name)
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
         except Exception as exception:
@@ -950,7 +1181,22 @@ class Controller:
         self.logger.debug('In set_playlist_name()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
-        playback_info["playlist_name"] = name
+        self._set_persistent_value(playback_info, "playlist_name", name)
+
+
+    def get_playing_message(self, playlist_name: str) -> str:
+        """Builds the localized playback announcement, including any size warning."""
+        data = self.handler_input.attributes_manager.request_attributes["_"]
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
+        speak_output = data[prompts.PMS_PLAYING].format(playlist_name)
+        if playback_info.get("playlist_truncated"):
+            if playback_info.get("playlist"):
+                speak_output += " " + data[prompts.PMS_PLAYLIST_SIZE_LIMIT]
+            else:
+                speak_output = data[prompts.PMS_PLAYLIST_SIZE_LIMIT]
+        return speak_output
 
 
     def get_plex_track_stream_url(self, plex_track: Track) -> str:
@@ -1043,7 +1289,12 @@ class Controller:
         """
 
         self.logger.debug('In add_plex_tracks()')
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
         for plex_track in plex_track_list:
+            if playback_info.get("playlist_truncated"):
+                break
             self.add_plex_track(plex_track)
 
 
@@ -1054,25 +1305,10 @@ class Controller:
         locale = self.handler_input.request_envelope.request.locale
         lang = locale.split("-", 1)[0].lower()
 
-        # convert to lowercase and remove accents
-        text = unidecode.unidecode(text.lower())
-        
-        # convert english number names
-        try:
-            text = parse(text, language="en")
-        except Exception:
-            pass
-
-        # convert number names according to locale
-        try:
-            text = parse(text, language=lang)
-        except Exception:
-            pass
-        
-        return text.strip()
+        return _normalize_text_cached(text, lang)
 
 
-    def best_match(self, query: str, candidates: List[str]) -> str:
+    def best_match(self, query: str, candidates: List[str]) -> Optional[str]:
         self.logger.debug('In best_match()')
         
         query_n = self.normalize_text(query)
@@ -1092,6 +1328,101 @@ class Controller:
         
         matched_norm, score, index = match
         return candidates[index]
+
+
+    def find_best_artist(
+        self, query: str, candidates: List[Artist]
+    ) -> Optional[Artist]:
+        if not candidates:
+            return None
+
+        artist_title = self.best_match(query, [artist.title for artist in candidates])
+        if artist_title is None:
+            return None
+
+        return next(
+            (artist for artist in candidates if artist.title == artist_title),
+            None,
+        )
+
+
+    def search_best_artist(self, query: str) -> Optional[Artist]:
+        candidates = self.section.searchArtists(
+            title=query, maxresults=config.PMS_DEFAULT_MAX_RESULTS
+        )
+        matched_artist = self.find_best_artist(query, candidates)
+        if matched_artist is not None:
+            return matched_artist
+
+        return self.find_best_artist(query, self.section.all())
+
+    def find_best_tracks(
+        self, query: str, candidates: List[Track], artist: Artist
+    ) -> List[Track]:
+        artist_tracks = [
+            track for track in candidates
+            if track.grandparentTitle
+            and track.grandparentTitle.casefold() == artist.title.casefold()
+        ]
+        if not artist_tracks:
+            return []
+
+        matched_title = self.best_match(
+            query, sorted({track.title for track in artist_tracks})
+        )
+        if matched_title is None:
+            return []
+
+        return [
+            track for track in artist_tracks
+            if track.title.casefold() == matched_title.casefold()
+        ]
+
+    def search_best_tracks(self, query: str, artist: Artist) -> List[Track]:
+        max_results = config.PMS_DEFAULT_MAX_RESULTS
+        candidates = self.section.searchTracks(
+            title=query, maxresults=max_results
+        )
+        matched_tracks = self.find_best_tracks(query, candidates, artist)
+        if not matched_tracks:
+            return self.find_best_tracks(query, artist.tracks(), artist)
+
+        if len(candidates) < max_results:
+            return matched_tracks
+
+        matched_title = matched_tracks[0].title
+        all_title_candidates = self.section.searchTracks(
+            title=matched_title, maxresults=None
+        )
+        complete_matches = self.find_best_tracks(
+            matched_title, all_title_candidates, artist
+        )
+        return complete_matches or matched_tracks
+
+    def find_best_album(
+        self, query: str, candidates: List[Album], artist: Artist
+    ) -> Optional[str]:
+        artist_albums = [
+            album for album in candidates
+            if album.parentTitle
+            and album.parentTitle.casefold() == artist.title.casefold()
+        ]
+        if not artist_albums:
+            return None
+
+        return self.best_match(
+            query, sorted({album.title for album in artist_albums})
+        )
+
+    def search_best_album(self, query: str, artist: Artist) -> Optional[str]:
+        candidates = self.section.searchAlbums(
+            title=query, maxresults=config.PMS_DEFAULT_MAX_RESULTS
+        )
+        matched_album = self.find_best_album(query, candidates, artist)
+        if matched_album is not None:
+            return matched_album
+
+        return self.find_best_album(query, artist.albums(), artist)
 
 
 #
@@ -1131,12 +1462,11 @@ class Controller:
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        self.clear_playlist()
-        self.add_plex_tracks(plex_track_list)
-
         playlist_name = data[prompts.PMS_PLNAME_RANDOM_MUSIC]
+        self.clear_playlist()
         self.set_playlist_name(playlist_name)
-        speak_output = data[prompts.PMS_PLAYING].format(playlist_name)
+        self.add_plex_tracks(plex_track_list)
+        speak_output = self.get_playing_message(playlist_name)
 
         self.handler_input.response_builder.speak(speak_output)
         self.logger.info(speak_output)
@@ -1173,44 +1503,32 @@ class Controller:
         if response is not None:
             return response
 
-        # Get the list of all artists
-        artists = sorted({a.title for a in self.section.all()})
-
-        # Get the best match for the artist string
-        artist_best_match = self.best_match(artist.value, artists)
-        if artist_best_match is None:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
-            self.logger.error(speak_output)
-            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
-
-        # Get the artist object
         try:
-            artist_results = self.section.searchArtists(title=artist_best_match)
+            matched_artist = self.search_best_artist(artist.value)
         except Exception as exception:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(artist.value)
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        if len(artist_results) == 0:
+        if matched_artist is None:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         # Get a list the popular tracks by the artist
-        plex_track_list = artist_results[0].popularTracks()
+        plex_track_list = matched_artist.popularTracks()
         if len(plex_track_list) == 0:
             # No popular tracks, so look for any tracks
-            plex_track_list = artist_results[0].tracks()
+            plex_track_list = matched_artist.tracks()
             if len(plex_track_list) == 0:
                 speak_output = data[prompts.PMS_TRACKS_SEARCH_EMPTY]
                 return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
+        playlist_name = data[prompts.PMS_PLNAME_MUSIC_BY_ARTIST].format(matched_artist.title)
         self.clear_playlist()
-        self.add_plex_tracks(plex_track_list)
-
-        playlist_name = data[prompts.PMS_PLNAME_MUSIC_BY_ARTIST].format(artist_results[0].title)
         self.set_playlist_name(playlist_name)
-        speak_output = data[prompts.PMS_PLAYING].format(playlist_name)
+        self.add_plex_tracks(plex_track_list)
+        speak_output = self.get_playing_message(playlist_name)
 
         self.handler_input.response_builder.speak(speak_output)
         self.logger.info(speak_output)
@@ -1246,111 +1564,100 @@ class Controller:
         if response is not None:
             return response
         
-        # Get the list of all artists
-        artists = sorted({a.title for a in self.section.all()})
-
-        # Get the best match for the artist string
-        artist_best_match = self.best_match(artist.value, artists)
-        if artist_best_match is None:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
-            self.logger.error(speak_output)
-            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
-
-        # Get the artist object
         try:
-            artist_results = self.section.searchArtists(title=artist_best_match)
+            matched_artist = self.search_best_artist(artist.value)
         except Exception as exception:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(artist.value)
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        if len(artist_results) == 0:
+        if matched_artist is None:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
-        # Get the list of all artist songs
-        songs = sorted({s.title for s in artist_results[0].tracks()})
-        
-        # Get the best match for the song string
-        song_best_match = self.best_match(song.value, songs)
-        if song_best_match is None:
-            speak_output = data[prompts.PMS_SONG_SEARCH_EMPTY].format(song=song.value, artist=artist_best_match)
+        try:
+            matching_tracks = self.search_best_tracks(song.value, matched_artist)
+        except Exception as exception:
+            speak_output = data[prompts.PMS_SONG_SEARCH_ERROR].format(
+                song=song.value, artist=matched_artist.title
+            )
+            self.logger.error(exception)
+            return self.handler_input.response_builder.speak(speak_output).response
+
+        if not matching_tracks:
+            speak_output = data[prompts.PMS_SONG_SEARCH_EMPTY].format(
+                song=song.value, artist=matched_artist.title
+            )
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         # Search for the track object
         try:
-            matching_tracks = [
-                track for track in artist_results[0].tracks()
-                if track.title.casefold() == song_best_match.casefold()
-            ]
-            if matching_tracks:
-                if len(matching_tracks) == 1:
-                    plex_track = matching_tracks[0]
-                else:
-                    # If there are multiple matching tracks, use the following selection criteria:
-                    #   1. Select the track with the highest user rating (if available).
-                    #   2. If multiple tracks have the same highest user rating, select the track with the highest popularity (ratingCount).
-                    #   3. If there are still multiple tracks, select the track with the earliest release date (originallyAvailableAt).
-
-                    selection_candidates = matching_tracks
-                    selected_track = None
-
-                    rated_tracks = [
-                        track for track in selection_candidates
-                        if track.userRating is not None
-                    ]
-                    if rated_tracks:
-                        highest_user_rating = max(track.userRating for track in rated_tracks)
-                        top_rated_tracks = [
-                            track for track in rated_tracks
-                            if track.userRating == highest_user_rating
-                        ]
-                        if len(top_rated_tracks) == 1:
-                            selected_track = top_rated_tracks[0]
-                        else:
-                            selection_candidates = top_rated_tracks
-
-                    if selected_track is None:
-                        popular_tracks = [
-                            track for track in selection_candidates
-                            if getattr(track, "ratingCount", None) is not None
-                            and track.ratingCount > 0
-                        ]
-                        if popular_tracks:
-                            highest_popularity = max(track.ratingCount for track in popular_tracks)
-                            top_popular_tracks = [
-                                track for track in popular_tracks
-                                if track.ratingCount == highest_popularity
-                            ]
-                            if len(top_popular_tracks) == 1:
-                                selected_track = top_popular_tracks[0]
-                            else:
-                                selection_candidates = top_popular_tracks
-
-                    if selected_track is not None:
-                        plex_track = selected_track
-                    else:
-                        plex_track = min(
-                            selection_candidates,
-                            key=lambda track: track.album().originallyAvailableAt or datetime.max
-                        )
+            if len(matching_tracks) == 1:
+                plex_track = matching_tracks[0]
             else:
-                speak_output = data[prompts.PMS_SONG_SEARCH_EMPTY].format(song=song.value, artist=artist_best_match)
-                self.logger.error(speak_output)
-                return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
+                # If there are multiple matching tracks, use the following selection criteria:
+                #   1. Select the track with the highest user rating (if available).
+                #   2. If multiple tracks have the same highest user rating, select the track with the highest popularity (ratingCount).
+                #   3. If there are still multiple tracks, select the track with the earliest release date (originallyAvailableAt).
+
+                selection_candidates = matching_tracks
+                selected_track = None
+
+                rated_tracks = [
+                    track for track in selection_candidates
+                    if track.userRating is not None
+                ]
+                if rated_tracks:
+                    highest_user_rating = max(track.userRating for track in rated_tracks)
+                    top_rated_tracks = [
+                        track for track in rated_tracks
+                        if track.userRating == highest_user_rating
+                    ]
+                    if len(top_rated_tracks) == 1:
+                        selected_track = top_rated_tracks[0]
+                    else:
+                        selection_candidates = top_rated_tracks
+
+                if selected_track is None:
+                    popular_tracks = [
+                        track for track in selection_candidates
+                        if getattr(track, "ratingCount", None) is not None
+                        and track.ratingCount > 0
+                    ]
+                    if popular_tracks:
+                        highest_popularity = max(track.ratingCount for track in popular_tracks)
+                        top_popular_tracks = [
+                            track for track in popular_tracks
+                            if track.ratingCount == highest_popularity
+                        ]
+                        if len(top_popular_tracks) == 1:
+                            selected_track = top_popular_tracks[0]
+                        else:
+                            selection_candidates = top_popular_tracks
+
+                if selected_track is not None:
+                    plex_track = selected_track
+                else:
+                    plex_track = min(
+                        selection_candidates,
+                        key=lambda track: track.album().originallyAvailableAt or datetime.max
+                    )
         except Exception as exception:
-            speak_output = data[prompts.PMS_SONG_SEARCH_ERROR].format(song=song.value, artist=artist_best_match)
+            speak_output = data[prompts.PMS_SONG_SEARCH_ERROR].format(
+                song=song.value, artist=matched_artist.title
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
+        playlist_name = data[prompts.PMS_PLNAME_SONG].format(
+            song=plex_track.title, artist=matched_artist.title
+        )
         self.clear_playlist()
-        self.add_plex_track(plex_track)
-
-        playlist_name = data[prompts.PMS_PLNAME_SONG].format(song=plex_track.title, artist=artist_results[0].title)
         self.set_playlist_name(playlist_name)
-        speak_output = data[prompts.PMS_PLAYING].format(playlist_name)
+        self.add_plex_track(plex_track)
+        speak_output = self.get_playing_message(playlist_name)
 
         self.handler_input.response_builder.speak(speak_output)
         self.logger.info(speak_output)
@@ -1386,57 +1693,57 @@ class Controller:
         if response is not None:
             return response
         
-        # Get the list of all artists
-        artists = sorted({a.title for a in self.section.all()})
-
-        # Get the best match for the artist string
-        artist_best_match = self.best_match(artist.value, artists)
-        if artist_best_match is None:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
-            self.logger.error(speak_output)
-            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
-
-        # Get the artist object
         try:
-            artist_results = self.section.searchArtists(title=artist_best_match)
+            matched_artist = self.search_best_artist(artist.value)
         except Exception as exception:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(artist.value)
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        if len(artist_results) == 0:
+        if matched_artist is None:
             speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
-        # Get the list of all albums
-        albums = sorted({al.title for al in artist_results[0].albums()})
-        
-        # Get the best match for the album string
-        album_best_match = self.best_match(album.value, albums)
+        try:
+            album_best_match = self.search_best_album(album.value, matched_artist)
+        except Exception as exception:
+            speak_output = data[prompts.PMS_ALBUM_SEARCH_ERROR].format(
+                album=album.value, artist=matched_artist.title
+            )
+            self.logger.error(exception)
+            return self.handler_input.response_builder.speak(speak_output).response
+
         if album_best_match is None:
-            speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(album=album.value, artist=artist_best_match)
+            speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(
+                album=album.value, artist=matched_artist.title
+            )
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         # Search for the album object
         try:
-            plex_track_list = artist_results[0].album(album_best_match)
+            plex_track_list = matched_artist.album(album_best_match)
         except NotFound  as exception:
-            speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(album=album.value, artist=artist_best_match)
+            speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(
+                album=album.value, artist=matched_artist.title
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
         except Exception as exception:
-            speak_output = data[prompts.PMS_ALBUM_SEARCH_ERROR].format(album.value, artist=artist_best_match)
+            speak_output = data[prompts.PMS_ALBUM_SEARCH_ERROR].format(
+                album=album.value, artist=matched_artist.title
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
+        playlist_name = data[prompts.PMS_PLNAME_ALBUM].format(
+            album=album_best_match, artist=matched_artist.title
+        )
         self.clear_playlist()
-        self.add_plex_tracks(plex_track_list)
-
-        playlist_name = data[prompts.PMS_PLNAME_ALBUM].format(album=album_best_match, artist=artist_results[0].title)
         self.set_playlist_name(playlist_name)
-        speak_output = data[prompts.PMS_PLAYING].format(playlist_name)
+        self.add_plex_tracks(plex_track_list)
+        speak_output = self.get_playing_message(playlist_name)
 
         self.handler_input.response_builder.speak(speak_output)
         self.logger.info(speak_output)
@@ -1484,12 +1791,11 @@ class Controller:
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
-        self.clear_playlist()
-        self.add_plex_tracks(plex_track_list)
-
         playlist_name = data[prompts.PMS_PLNAME_MUSIC_BY_GENRE].format(genre.value)
+        self.clear_playlist()
         self.set_playlist_name(playlist_name)
-        speak_output = data[prompts.PMS_PLAYING].format(playlist_name)
+        self.add_plex_tracks(plex_track_list)
+        speak_output = self.get_playing_message(playlist_name)
 
         self.handler_input.response_builder.speak(speak_output)
         self.logger.info(speak_output)
@@ -1524,19 +1830,12 @@ class Controller:
         if response is not None:
             return response
         
-        # Get the list of all playlists of music section
-        playlists = sorted({pl.title for pl in self.section.playlists()})
-
-        # Get the best match for the playlist string
-        playlist_best_match = self.best_match(playlist.value, playlists)
-        if playlist_best_match is None:
-            speak_output = data[prompts.PMS_PLAYLIST_SEARCH_EMPTY].format(playlist.value)
-            self.logger.error(speak_output)
-            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
-
         # Get the playlist object
         try:
-            plex_track_list =  self.section.playlist(title=playlist_best_match)
+            playlist_obj = self.section.playlist(title=playlist.value)
+            plex_track_list = playlist_obj.fetchItems(
+                f"{playlist_obj.key}/items", maxresults=config.PMS_DEFAULT_MAX_RESULTS
+            )
         except NotFound  as exception:
             speak_output = data[prompts.PMS_PLAYLIST_SEARCH_EMPTY].format(playlist.value)
             self.logger.error(exception)
@@ -1546,12 +1845,16 @@ class Controller:
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        self.clear_playlist()
-        self.add_plex_tracks(plex_track_list)
+        if len(plex_track_list) == 0:
+            speak_output = data[prompts.PMS_PLAYLIST_EMPTY].format(playlist.value)
+            self.logger.error(speak_output)
+            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         playlist_name = data[prompts.PMS_PLNAME_PLAYLIST].format(playlist.value)
+        self.clear_playlist()
         self.set_playlist_name(playlist_name)
-        speak_output = data[prompts.PMS_PLAYING].format(playlist_name)
+        self.add_plex_tracks(plex_track_list)
+        speak_output = self.get_playing_message(playlist_name)
 
         self.handler_input.response_builder.speak(speak_output)
         self.logger.info(speak_output)
