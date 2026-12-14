@@ -164,8 +164,6 @@ class Controller:
             Plays a specific song by a given artist.
         play_album_by_artist() -> Response:
             Plays a specific album by a given artist.
-        play_music_by_genre() -> Response:
-            Plays music by a given genre.
         play_playlist() -> Response:
             Plays a Plex playlist.
     """
@@ -1398,58 +1396,6 @@ class Controller:
         playlist_name = data[prompts.PMS_PLNAME_ALBUM].format(
             album=album_best_match, artist=matched_artist.title
         )
-        self.clear_playlist()
-        self.set_playlist_name(playlist_name)
-        self.add_plex_tracks(plex_track_list)
-        speak_output = self.get_playing_message(playlist_name)
-
-        self.handler_input.response_builder.speak(speak_output)
-        self.logger.info(speak_output)
-        return self.start_playback()
-
-
-    def play_music_by_genre (self) -> Response:
-        """
-        Play music by a given genre.
-        This method searches music by genre. If no tracks are found or an error
-        occurs during the search, an appropriate response is returned. Otherwise,
-        it clears the current playlist, adds the found tracks to the playlist, sets
-        the playlist name, and starts playback.
-        Returns:
-            Response: The response object containing the result of the playback action.
-        """
-
-        self.logger.debug('In play_music_by_genre()')
-
-        # get localization data
-        data = self.handler_input.attributes_manager.request_attributes["_"]
-
-        # Get variable(s) from intent
-        genre = get_slot_value_v2(self.handler_input, 'genre')
-        if genre is None:
-            speak_output = data[prompts.SKILL_INTENT_SLOTS_MISSING]
-            self.logger.error(speak_output)
-            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
-
-        # Get the music section
-        response = self.load_music_section()
-        if response is not None:
-            return response
-
-        # Search for the style (Plex server is more specfic with style than genre tags)
-        try:
-            plex_track_list = self.section.searchTracks(sort='random', maxresults=config.PMS_DEFAULT_MAX_RESULTS, style=genre.value)
-        except Exception as exception:
-            speak_output = data[prompts.PMS_GENRE_SEARCH_ERROR].format(genre.value)
-            self.logger.error(exception)
-            return self.handler_input.response_builder.speak(speak_output).response
-
-        if len(plex_track_list)==0:
-            speak_output = data[prompts.PMS_GENRE_SEARCH_EMPTY].format(genre.value)
-            self.logger.error(speak_output)
-            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
-
-        playlist_name = data[prompts.PMS_PLNAME_MUSIC_BY_GENRE].format(genre.value)
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
         self.add_plex_tracks(plex_track_list)

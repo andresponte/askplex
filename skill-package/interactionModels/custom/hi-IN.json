@@ -150,24 +150,6 @@
         {
           "slots": [
             {
-              "name": "genre",
-              "type": "AMAZON.Genre"
-            }
-          ],
-          "name": "PlayMusicByGenre",
-          "samples": [
-            "शैली {genre}",
-            "संगीत {genre}",
-            "संगीत शैली {genre}",
-            "शैली {genre} से गाने चलाओ",
-            "शैली {genre} से संगीत चलाओ",
-            "संगीत {genre} शैली में चलाओ",
-            "संगीत शैली {genre} से चलाओ"
-          ]
-        },
-        {
-          "slots": [
-            {
               "name": "playlist",
               "type": "playlist_names"
             }
