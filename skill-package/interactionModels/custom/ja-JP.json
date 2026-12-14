@@ -140,22 +140,6 @@
         {
           "slots": [
             {
-              "name": "genre",
-              "type": "AMAZON.Genre"
-            }
-          ],
-          "name": "PlayMusicByGenre",
-          "samples": [
-            "{genre}のジャンル",
-            "{genre}の音楽",
-            "{genre}ジャンルの音楽",
-            "{genre}ジャンルの曲を再生して",
-            "{genre}ジャンルの音楽を再生して"
-          ]
-        },
-        {
-          "slots": [
-            {
               "name": "playlist",
               "type": "playlist_names"
             }

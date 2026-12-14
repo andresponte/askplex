@@ -146,24 +146,6 @@
         {
           "slots": [
             {
-              "name": "genre",
-              "type": "AMAZON.Genre"
-            }
-          ],
-          "name": "PlayMusicByGenre",
-          "samples": [
-            "نوع {genre}",
-            "موسيقى {genre}",
-            "موسيقى من نوع {genre}",
-            "شغل أغاني من نوع {genre}",
-            "شغل نوع {genre}",
-            "شغل موسيقى {genre}",
-            "شغل موسيقى من نوع {genre}"
-          ]
-        },
-        {
-          "slots": [
-            {
               "name": "playlist",
               "type": "playlist_names"
             }

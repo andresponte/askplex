@@ -748,24 +748,6 @@ class PlayAlbumByArtistHandler(AbstractRequestHandler):
         return player_controller.play_album_by_artist()
 
 
-class PlayMusicByGenreHandler(AbstractRequestHandler):
-    """
-    Handler for the 'PlayMusicByGenre' intent.
-    Returns:
-        Response: The response object containing the result of the playback action.
-    """
-
-    def can_handle(self, handler_input):
-        # type: (HandlerInput) -> bool
-        return is_intent_name('PlayMusicByGenre')(handler_input)
-
-    def handle(self, handler_input):
-        # type: (HandlerInput) -> Response
-        logger.debug('In PlayMusicByGenreHandler()')
-        player_controller = controller.Controller(logger, handler_input)
-        return player_controller.play_music_by_genre()
-
-
 class PlayPlaylistHandler(AbstractRequestHandler):
     """
     Handler for the 'PlayPlaylist' intent.
@@ -1014,7 +996,6 @@ sb.add_request_handler(PlayRandomMusicHandler())
 sb.add_request_handler(PlayMusicByArtistHandler())
 sb.add_request_handler(PlayAlbumByArtistHandler())
 sb.add_request_handler(PlaySongByArtistHandler())
-sb.add_request_handler(PlayMusicByGenreHandler())
 sb.add_request_handler(PlayPlaylistHandler())
 sb.add_exception_handler(CatchAllExceptionHandler())
 # Register Interceptors
