@@ -455,7 +455,8 @@ class Controller:
             self._set_persistent_value(playback_info, "in_playback_session", False)
             return self.handler_input.response_builder.response
 
-        directive = PlayDirective(play_behavior=PlayBehavior.REPLACE_ALL, audio_item=self.track_to_audio_item(current_track, int(playback_info["offset_in_ms"]), None))
+        offset = int(playback_info["offset_in_ms"])
+        directive = PlayDirective(play_behavior=PlayBehavior.REPLACE_ALL, audio_item=self.track_to_audio_item(current_track, offset, None))
         self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
 
         return self.handler_input.response_builder.response
@@ -486,10 +487,38 @@ class Controller:
     def pause_playback (self) -> Response:
         """
         Handles the pause command.
-        Returns:
-            Response: The response object with the stop directive.
+        Saves Alexa's current position before stopping the stream, so a resume
+        does not depend on the asynchronous PlaybackStopped event arriving first.
         """
         self.logger.debug('In pause_playback()')
+
+        audio_player = getattr(
+            self.handler_input.request_envelope.context, "audio_player", None
+        )
+        current_track = self.get_current_track()
+        offset = (
+            getattr(audio_player, "offset_in_milliseconds", None)
+            if audio_player is not None
+            else None
+        )
+        player_token_matches = (
+            audio_player is not None
+            and current_track is not None
+            and getattr(audio_player, "token", None) == current_track.get("id")
+        )
+        playback_info = (
+            self.handler_input.attributes_manager.persistent_attributes.get(
+                "playback_info"
+            )
+        )
+        if audio_player is not None and current_track is not None:
+            if (
+                player_token_matches
+                and isinstance(offset, int)
+                and not isinstance(offset, bool)
+                and offset >= 0
+            ):
+                self._set_persistent_value(playback_info, "offset_in_ms", offset)
 
         self.handler_input.response_builder.add_directive(StopDirective()).set_should_end_session(True)
         return self.handler_input.response_builder.response
@@ -669,16 +698,19 @@ class Controller:
         """
 
         self.logger.debug('In playback_stopped()')
+        request = self.handler_input.request_envelope.request
+        playback_info = (
+            self.handler_input.attributes_manager.persistent_attributes.get(
+                "playback_info"
+            )
+        )
         if not self._is_current_playback_event():
             return self.handler_input.response_builder.response
-
-        persistence_attr = self.handler_input.attributes_manager.persistent_attributes
-        playback_info = persistence_attr.get("playback_info")
 
         self._set_persistent_value(
             playback_info,
             "offset_in_ms",
-            self.handler_input.request_envelope.request.offset_in_milliseconds,
+            request.offset_in_milliseconds,
         )
 
         return self.handler_input.response_builder.response
