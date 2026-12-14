@@ -151,24 +151,6 @@
         {
           "slots": [
             {
-              "name": "genre",
-              "type": "AMAZON.Genre"
-            }
-          ],
-          "name": "PlayMusicByGenre",
-          "samples": [
-            "Genere {genre}",
-            "Musica {genre}",
-            "Musica del genere {genre}",
-            "Riproduci canzoni del genere {genre}",
-            "Riproduci genere {genre}",
-            "Riproduci musica {genre}",
-            "Riproduci musica del genere {genre}"
-          ]
-        },
-        {
-          "slots": [
-            {
               "name": "playlist",
               "type": "playlist_names"
             }
