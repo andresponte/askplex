@@ -3,6 +3,7 @@ import sys
 import json
 import os
 import boto3
+from urllib.parse import urlsplit
 
 from ask_sdk_core.dispatch_components import AbstractRequestHandler, AbstractRequestInterceptor, AbstractResponseInterceptor, AbstractExceptionHandler
 from ask_sdk_model.interfaces.audioplayer import PlayerActivity
@@ -115,13 +116,15 @@ class LaunchRequestHandler(AbstractRequestHandler):
         persistence_attr = handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
         player_controller = controller.Controller(logger, handler_input)
+        current_track = None
 
         # Check if there is a previous playback currently playing
         if playback_info.get("in_playback_session"):
             current_track = player_controller.get_current_track()
-            if current_track is not None:
-                player_activity = handler_input.request_envelope.context.audio_player.player_activity
-                player_token = handler_input.request_envelope.context.audio_player.token
+            audio_player = handler_input.request_envelope.context.audio_player
+            if current_track is not None and audio_player is not None:
+                player_activity = audio_player.player_activity
+                player_token = audio_player.token
                 current_track_id = current_track.get("id")
 
                 if player_activity == PlayerActivity.PLAYING and player_token == current_track_id:
@@ -134,12 +137,19 @@ class LaunchRequestHandler(AbstractRequestHandler):
         session_attr = handler_input.attributes_manager.session_attributes
         playback_info = persistence_attr.get("playback_info")
 
-        if not playback_info.get('in_playback_session'):
+        if (
+            not playback_info.get("in_playback_session")
+            or playback_info.get("artist_radio_started")
+        ):
             speak_output = data[prompts.SKILL_WELCOME]
             reprompt = data[prompts.SKILL_WELCOME_REPROMPT]
             session_attr["request"]="action"
         else:
-            speak_output = data[prompts.SKILL_WELCOME_PLAYBACK].format(playback_info.get('playlist_name'))
+            current_track_title = (
+                current_track.get("title") if current_track else None
+            )
+            resume_label = current_track_title or playback_info.get("playlist_name")
+            speak_output = data[prompts.SKILL_WELCOME_PLAYBACK].format(resume_label)
             reprompt = data[prompts.SKILL_WELCOME_PLAYBACK_REPROMPT]
             session_attr["request"]="resume"
 
@@ -481,7 +491,7 @@ class PlaybackStartedHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         # type: (HandlerInput) -> Response
-        logger.debug('In PlaybackStartedHandler()')
+        logger.info('Received AudioPlayer.PlaybackStarted')
         player_controller = controller.Controller(logger, handler_input)
         return player_controller.playback_started()
 
@@ -499,7 +509,7 @@ class PlaybackStoppedHandler(AbstractRequestHandler):
 
     def handle(self, handler_input: HandlerInput) -> Response:
         # type: (HandlerInput) -> Response
-        logger.debug('In PlaybackStoppedHandler()')
+        logger.info('Received AudioPlayer.PlaybackStopped')
         player_controller = controller.Controller(logger, handler_input)
         return player_controller.playback_stopped()
 
@@ -518,7 +528,7 @@ class PlaybackNearlyFinishedHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         # type: (HandlerInput) -> Response
-        logger.debug('In PlaybackNearlyFinishedHandler()')
+        logger.info('Received AudioPlayer.PlaybackNearlyFinished')
         player_controller = controller.Controller(logger, handler_input)
         return player_controller.playback_nearly_finished()
 
@@ -536,7 +546,7 @@ class PlaybackFinishedHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         # type: (HandlerInput) -> Response
-        logger.debug('In PlaybackFinishedHandler()')
+        logger.info('Received AudioPlayer.PlaybackFinished')
         player_controller = controller.Controller(logger, handler_input)
         return player_controller.playback_finished()
 
@@ -554,7 +564,13 @@ class PlaybackFailedEventHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         # type: (HandlerInput) -> Response
-        logger.debug('In PlaybackFailedEventHandler()')
+        request = handler_input.request_envelope.request
+        error = getattr(request, "error", None)
+        error_type = getattr(error, "type", None) or "unknown"
+        logger.error(
+            "Received AudioPlayer.PlaybackFailed (error.type=%s)",
+            error_type,
+        )
         player_controller = controller.Controller(logger, handler_input)
         return player_controller.playback_failed()
 
@@ -815,6 +831,7 @@ class LoadPersistenceAttributesRequestInterceptor(AbstractRequestInterceptor):
                 "playback_index_changed": False,
                 "next_stream_enqueued": False,
                 "in_playback_session": False,
+                "artist_radio_started": False,
             }
             logger.debug(f"Controller's default settings loaded")
 
@@ -828,7 +845,45 @@ class ResponseLogger(AbstractResponseInterceptor):
 
     def process(self, handler_input, response):
         # type: (HandlerInput, Response) -> None
-        logger.debug("Alexa Response: {}".format(response))
+        directives = getattr(response, "directives", None) or []
+        play_directives = [
+            directive
+            for directive in directives
+            if getattr(directive, "object_type", None) == "AudioPlayer.Play"
+        ]
+        if not play_directives:
+            logger.info("Alexa response contains no AudioPlayer.Play directive")
+        else:
+            for directive in play_directives:
+                audio_item = getattr(directive, "audio_item", None)
+                stream = getattr(audio_item, "stream", None)
+                url = getattr(stream, "url", None)
+                if isinstance(url, str):
+                    parsed_url = urlsplit(url)
+                    scheme = parsed_url.scheme or "missing"
+                    path = parsed_url.path.lower()
+                    stream_source = (
+                        "transcode"
+                        if "/:/transcode/" in path
+                        else "direct"
+                    )
+                    media_format = (
+                        "mp3"
+                        if path.endswith(".mp3")
+                        else "hls"
+                        if path.endswith(".m3u8")
+                        else "other"
+                    )
+                else:
+                    scheme = "missing"
+                    media_format = "missing"
+                    stream_source = "missing"
+                logger.info(
+                    "Alexa response includes AudioPlayer.Play (scheme=%s, format=%s, source=%s)",
+                    scheme,
+                    media_format,
+                    stream_source,
+                )
 
 
 class SavePersistenceAttributesResponseInterceptor(AbstractResponseInterceptor):

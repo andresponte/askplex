@@ -1,26 +1,50 @@
+import json
 import random
 import unidecode
 
+from copy import deepcopy
 from typing import List, Dict
 from logging import Logger
 
+from boto3.dynamodb.types import TypeSerializer
 from ask_sdk_model import Response
 from ask_sdk_model.interfaces.audioplayer import AudioItem, Stream, AudioItemMetadata, PlayDirective, PlayBehavior, StopDirective
 from ask_sdk_model.interfaces import display
 from ask_sdk_core.handler_input import HandlerInput
 from ask_sdk_core.utils import get_slot_value_v2
 
+from requests.exceptions import RequestException
 from datetime import datetime
 from number_parser import parse
 from urllib.parse import urlsplit, urlunsplit
-from plexapi.audio import Track
+from plexapi.audio import Artist, Track
+from plexapi.playqueue import PlayQueue
 from plexapi.server import PlexServer
-from plexapi.exceptions import NotFound
+from plexapi.exceptions import NotFound, PlexApiException
 
 from rapidfuzz import process, fuzz
 
 from . import config
 from . import prompts
+
+DYNAMODB_SAFE_ITEM_SIZE_BYTES = 300 * 1024
+ARTIST_RADIO_AUTOPLAY_CANDIDATE_LIMIT = 5
+ARTIST_RADIO_RECENT_TRACK_IDS_LIMIT = 50
+
+
+def _estimate_dynamodb_serialized_size(attributes: Dict) -> int:
+    serializer = TypeSerializer()
+    serialized_attributes = {
+        key: serializer.serialize(value) for key, value in attributes.items()
+    }
+    return len(
+        json.dumps(
+            serialized_attributes,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+
 
 class Controller:
     """
@@ -203,6 +227,42 @@ class Controller:
             return playback_info["playlist"].get(str(play_order[index]))
 
 
+    def _sync_playback_index_with_token(self, token) -> bool:
+        if token is None:
+            return False
+
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
+        playlist = playback_info["playlist"]
+        play_order = playback_info["play_order"]
+        token = str(token)
+        current_index = int(playback_info["index"])
+
+        if 0 <= current_index < len(play_order):
+            current_track = playlist.get(str(play_order[current_index]))
+            if current_track and str(current_track.get("id")) == token:
+                return True
+
+        for index, playlist_index in enumerate(play_order):
+            track = playlist.get(str(playlist_index))
+            if track and str(track.get("id")) == token:
+                playback_info["index"] = index
+                playback_info["playback_index_changed"] = True
+                return True
+
+        return False
+
+
+    def _mark_artist_radio_started(self) -> None:
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
+        current_track = self.get_current_track()
+        if current_track and current_track.get("artist_radio_track"):
+            playback_info["artist_radio_started"] = True
+
+
     def shuffle_play_order(self, shuffle: bool) -> None:
         """
         Adjusts the playback order of the playlist based on the shuffle parameter.
@@ -264,6 +324,10 @@ class Controller:
         playback_info["playback_index_changed"] = True
         playback_info["playlist"] = {}
         playback_info["play_order"] = []
+        playback_info.pop("artist_radio_anchor_id", None)
+        playback_info.pop("artist_radio_last_seed", None)
+        playback_info.pop("artist_radio_recent_ids", None)
+        playback_info["artist_radio_started"] = False
 
 
 #
@@ -321,6 +385,12 @@ class Controller:
         self.logger.debug('In resume_playback()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
+
+        if playback_info.get("artist_radio_started"):
+            self.logger.info(
+                "Playback resume skipped because artist radio has already started"
+            )
+            return self.handler_input.response_builder.response
 
         current_track = self.get_current_track()
 
@@ -479,7 +549,10 @@ class Controller:
         self.logger.debug('In playback_started()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
+        request = self.handler_input.request_envelope.request
 
+        self._sync_playback_index_with_token(request.token)
+        self._mark_artist_radio_started()
         playback_info["in_playback_session"] = True
 
         return self.handler_input.response_builder.response
@@ -496,8 +569,12 @@ class Controller:
         self.logger.debug('In playback_stopped()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
+        request = self.handler_input.request_envelope.request
 
-        playback_info["offset_in_ms"] = self.handler_input.request_envelope.request.offset_in_milliseconds
+        self._sync_playback_index_with_token(request.token)
+        self._mark_artist_radio_started()
+        playback_info["offset_in_ms"] = request.offset_in_milliseconds
+        playback_info["in_playback_session"] = True
 
         return self.handler_input.response_builder.response
 
@@ -505,31 +582,283 @@ class Controller:
     def playback_nearly_finished (self) -> Response:
         """
         Handles the event when playback is nearly finished.
-        This method retrieves the next track and queues it for playback.
+        This method queues the next playlist track or, at the end of the queue,
+        tracks from the current artist's Plex radio station.
         Returns:
             Response: The response object with the enqueue directive and the next track
-            in audio item format. If there are no more tracks, the response object is empty.
+            in audio item format. If no track can be queued, the response is empty.
         """
 
         self.logger.debug('In playback_nearly_finished()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
+        request = self.handler_input.request_envelope.request
+        self._sync_playback_index_with_token(request.token)
+        self._mark_artist_radio_started()
 
         if playback_info.get("next_stream_enqueued"):
+            self.logger.info(
+                "Artist radio skipped because a stream is already enqueued"
+            )
             return self.handler_input.response_builder.response
 
         next_track = self.get_next_track(False)
-        if next_track == None:
+        if next_track is not None:
+            current_track = self.get_current_track()
+            playback_info["next_stream_enqueued"] = True
+            self.logger.info(f'Queuing next track: {next_track["title"]} by {next_track["artist"]}')
+
+            directive = PlayDirective(play_behavior=PlayBehavior.ENQUEUE, audio_item=self.track_to_audio_item(next_track, 0, current_track["id"]))
+            self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
+            return self.handler_input.response_builder.response
+
+        playback_setting = persistence_attr.get("playback_setting")
+        if playback_setting.get("loop"):
+            self.logger.info("Artist radio skipped because loop is enabled")
+            return self.handler_input.response_builder.response
+        if not config.PMS_ARTIST_RADIO_AUTOPLAY:
+            self.logger.info("Artist radio autoplay is disabled in configuration")
             return self.handler_input.response_builder.response
 
         current_track = self.get_current_track()
-        playback_info["next_stream_enqueued"] = True
-        self.logger.info(f'Queuing next track: {next_track["title"]} by {next_track["artist"]}')
+        if current_track is None:
+            self.logger.info("Artist radio skipped because there is no current track")
+            return self.handler_input.response_builder.response
+
+        seed_id = str(current_track.get("id", ""))
+        if not seed_id or playback_info.get("artist_radio_last_seed") == seed_id:
+            self.logger.info(
+                "Artist radio skipped because the current track was already attempted"
+            )
+            return self.handler_input.response_builder.response
+
+        playback_info["artist_radio_last_seed"] = seed_id
+        lookup_stage = "connect to Plex"
+        try:
+            self.plex_server = PlexServer(config.PMS_SERVER_URL, config.PMS_SERVER_TOKEN)
+            artist_radio_anchor_id = playback_info.get("artist_radio_anchor_id")
+            if artist_radio_anchor_id is not None:
+                lookup_stage = "load anchored artist"
+                artist = self.plex_server.fetchItem(
+                    int(artist_radio_anchor_id),
+                    cls=Artist,
+                )
+            else:
+                lookup_stage = "load seed track"
+                plex_track = self.plex_server.fetchItem(int(seed_id), cls=Track)
+                lookup_stage = "resolve seed artist"
+                artist = plex_track.artist()
+                if artist is None:
+                    self.logger.info(
+                        "Artist radio unavailable because Plex returned no artist for track %s",
+                        seed_id,
+                    )
+                    return self.handler_input.response_builder.response
+
+                artist_radio_anchor_id = getattr(artist, "ratingKey", None)
+                if artist_radio_anchor_id is None:
+                    self.logger.info(
+                        "Artist radio unavailable because Plex returned no artist ID for track %s",
+                        seed_id,
+                    )
+                    return self.handler_input.response_builder.response
+                playback_info["artist_radio_anchor_id"] = str(artist_radio_anchor_id)
+
+            lookup_stage = "request artist station"
+            artist_station = artist.station()
+            if artist_station is None:
+                self.logger.info(
+                    "Plex returned no artist radio station for %s",
+                    getattr(artist, "title", None) or current_track.get("artist"),
+                )
+                return self.handler_input.response_builder.response
+            lookup_stage = "create artist radio play queue"
+            artist_radio_queue = PlayQueue.fromStationKey(
+                self.plex_server,
+                artist_station.key,
+            )
+            lookup_stage = "read artist radio play queue"
+            station_tracks = artist_radio_queue.items or []
+        except (
+            PlexApiException,
+            RequestException,
+            ValueError,
+            TypeError,
+            AttributeError,
+        ) as exception:
+            self.logger.warning(
+                "Artist radio lookup failed for track %s during %s (%s)",
+                seed_id,
+                lookup_stage,
+                type(exception).__name__,
+            )
+            return self.handler_input.response_builder.response
+        self.logger.info(
+            "Artist radio for %s returned %d tracks",
+            getattr(artist, "title", None) or current_track.get("artist"),
+            len(station_tracks),
+        )
+
+        existing_ids = {
+            str(track.get("id"))
+            for track in playback_info["playlist"].values()
+            if track.get("id") is not None
+        }
+        existing_ids.update(
+            str(track_id)
+            for track_id in playback_info.get("artist_radio_recent_ids", []) or []
+        )
+        existing_ids.add(seed_id)
+        added_tracks = 0
+        for station_track in station_tracks:
+            station_track_id = getattr(station_track, "ratingKey", None)
+            if station_track_id is None:
+                continue
+            station_track_id = str(station_track_id)
+            if station_track_id in existing_ids:
+                continue
+
+            try:
+                track = self._plex_track_to_dict(station_track)
+                track["artist_radio_track"] = True
+            except (PlexApiException, RequestException, ValueError, TypeError, AttributeError, IndexError) as exception:
+                self.logger.warning(
+                    "Could not prepare artist radio track for seed %s (%s)",
+                    seed_id,
+                    type(exception).__name__,
+                )
+                continue
+
+            if not self._add_artist_radio_track_with_history_pruning(track):
+                self.logger.info(
+                    "Skipping artist radio track for seed %s: no played history can be pruned to fit the safe size limit",
+                    seed_id,
+                )
+                continue
+
+            existing_ids.add(station_track_id)
+            added_tracks += 1
+            if added_tracks >= ARTIST_RADIO_AUTOPLAY_CANDIDATE_LIMIT:
+                break
+
+        if added_tracks == 0:
+            self.logger.info(
+                "Artist radio found no new tracks that fit the playlist"
+            )
+            return self.handler_input.response_builder.response
+
+        next_track = self.get_next_track(False)
+        if next_track is None:
+            self.logger.error(
+                "Artist radio added tracks but could not resolve the next track for seed %s",
+                seed_id,
+            )
+            return self.handler_input.response_builder.response
+
+        self.logger.info(
+            "Queuing artist radio track %s by %s",
+            next_track["title"],
+            next_track["artist"],
+        )
 
         directive = PlayDirective(play_behavior=PlayBehavior.ENQUEUE, audio_item=self.track_to_audio_item(next_track, 0, current_track["id"]))
+        playback_info["next_stream_enqueued"] = True
         self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
 
         return self.handler_input.response_builder.response
+
+
+    def _add_artist_radio_track_with_history_pruning(self, track: Dict) -> bool:
+        persistent_attributes = self.handler_input.attributes_manager.persistent_attributes
+        try:
+            projected_attributes = deepcopy(persistent_attributes)
+            while True:
+                candidate_attributes = deepcopy(projected_attributes)
+                candidate_info = candidate_attributes["playback_info"]
+                playlist_index = len(candidate_info["playlist"])
+                candidate_info["playlist"][str(playlist_index)] = track
+                candidate_info["play_order"].append(playlist_index)
+
+                if (
+                    _estimate_dynamodb_serialized_size(candidate_attributes)
+                    <= DYNAMODB_SAFE_ITEM_SIZE_BYTES
+                ):
+                    playback_info = persistent_attributes["playback_info"]
+                    for key in (
+                        "playlist",
+                        "play_order",
+                        "index",
+                        "playback_index_changed",
+                        "artist_radio_recent_ids",
+                    ):
+                        if key in candidate_info:
+                            playback_info[key] = candidate_info[key]
+                    return True
+
+                if not self._prune_oldest_played_track(
+                    projected_attributes["playback_info"]
+                ):
+                    return False
+        except (TypeError, ValueError):
+            self.logger.warning(
+                "Could not estimate or compact persistent attributes for artist radio"
+            )
+            return False
+
+
+    def _prune_oldest_played_track(self, playback_info: Dict) -> bool:
+        play_order = playback_info["play_order"]
+        current_index = int(playback_info["index"])
+        if current_index <= 0 or current_index >= len(play_order):
+            return False
+
+        playlist = playback_info["playlist"]
+        removed_playlist_index = play_order[0]
+        removed_track = playlist.get(str(removed_playlist_index))
+        if removed_track is None:
+            return False
+
+        remaining_order = play_order[1:]
+        remaining_items = []
+        try:
+            for key, value in playlist.items():
+                playlist_index = int(key)
+                if playlist_index != removed_playlist_index:
+                    remaining_items.append((playlist_index, value))
+            remaining_items.sort(key=lambda item: item[0])
+        except (TypeError, ValueError):
+            return False
+
+        index_map = {
+            old_index: new_index
+            for new_index, (old_index, _) in enumerate(remaining_items)
+        }
+        if any(playlist_index not in index_map for playlist_index in remaining_order):
+            return False
+
+        playback_info["playlist"] = {
+            str(new_index): value
+            for new_index, (_, value) in enumerate(remaining_items)
+        }
+        playback_info["play_order"] = [
+            index_map[playlist_index] for playlist_index in remaining_order
+        ]
+        playback_info["index"] = current_index - 1
+        playback_info["playback_index_changed"] = True
+
+        recent_track_ids = playback_info.get("artist_radio_recent_ids", []) or []
+        removed_track_id = removed_track.get("id")
+        if removed_track_id is not None:
+            recent_ids = [
+                str(track_id)
+                for track_id in recent_track_ids
+                if str(track_id) != str(removed_track_id)
+            ]
+            recent_ids.append(str(removed_track_id))
+            playback_info["artist_radio_recent_ids"] = recent_ids[
+                -ARTIST_RADIO_RECENT_TRACK_IDS_LIMIT:
+            ]
+        return True
 
 
     def playback_finished (self) -> Response:
@@ -545,17 +874,18 @@ class Controller:
         self.logger.debug('In playback_finished()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_info = persistence_attr.get("playback_info")
+        request = self.handler_input.request_envelope.request
+        self._sync_playback_index_with_token(request.token)
+        self._mark_artist_radio_started()
 
         # get next track just to update the index
         next_track = self.get_next_track(True)
-        if next_track == None:
-            return self.handler_input.response_builder.response
-
         playback_info["in_playback_session"] = False
         playback_info["next_stream_enqueued"] = False
         playback_info["offset_in_ms"] = 0
 
-        self.logger.info(f'Next track: {next_track["title"]} by {next_track["artist"]} updated')
+        if next_track is not None:
+            self.logger.info(f'Next track: {next_track["title"]} by {next_track["artist"]} updated')
         return self.handler_input.response_builder.response
 
 
@@ -668,9 +998,10 @@ class Controller:
         if not url_parts.path.endswith("/start.m3u8"):
             raise ValueError(f"Unexpected Plex transcode URL path: {url_parts.path}")
 
+        transcode_path = url_parts.path[:-len("/start.m3u8")]
         return urlunsplit(
             url_parts._replace(
-                path=f"{url_parts.path.removesuffix('/start.m3u8')}/start.mp3"
+                path=f"{transcode_path}/start.mp3"
             )
         )
 
@@ -685,17 +1016,21 @@ class Controller:
         """
 
         self.logger.debug('In add_plex_track()')
-        track = {
-                "id": str(plex_track.ratingKey),
-                "title": plex_track.title,
-                "artist": plex_track.grandparentTitle,
-                "artist_art": plex_track.url(plex_track.grandparentArt),
-                "album": plex_track.parentTitle,
-                "album_art": plex_track.url(plex_track.parentThumb),
-                "uri": self.get_plex_track_stream_url(plex_track)
-                }
+        self.add_track(self._plex_track_to_dict(plex_track))
 
-        self.add_track(track)
+
+    def _plex_track_to_dict(self, plex_track: Track) -> Dict:
+        artist_art = plex_track.grandparentArt
+        album_art = plex_track.parentThumb
+        return {
+            "id": str(plex_track.ratingKey),
+            "title": plex_track.title,
+            "artist": plex_track.grandparentTitle,
+            "artist_art": plex_track.url(artist_art) if artist_art else None,
+            "album": plex_track.parentTitle,
+            "album_art": plex_track.url(album_art) if album_art else None,
+            "uri": self.get_plex_track_stream_url(plex_track),
+        }
 
 
     def add_plex_tracks(self, plex_track_list: List[Track]) -> None:
