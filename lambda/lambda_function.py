@@ -205,7 +205,16 @@ class LaunchRequestHandler(AbstractRequestHandler):
             current_track_title = (
                 current_track.get("title") if current_track else None
             )
-            resume_label = current_track_title or playback_info.get("playlist_name")
+            current_track_artist = (
+                current_track.get("artist") if current_track else None
+            )
+            if current_track_title and current_track_artist:
+                resume_label = data[prompts.PMS_PLNAME_SONG].format(
+                    song=current_track_title,
+                    artist=current_track_artist,
+                )
+            else:
+                resume_label = playback_info.get("playlist_name")
             speak_output = data[prompts.SKILL_WELCOME_PLAYBACK].format(resume_label)
             reprompt = data[prompts.SKILL_WELCOME_PLAYBACK_REPROMPT]
             session_attr["request"]="resume"
