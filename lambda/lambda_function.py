@@ -799,8 +799,20 @@ class CatchAllExceptionHandler(AbstractExceptionHandler):
         logger.info("In CatchAllExceptionHandler()")
         logger.error(exception, exc_info=True)
 
+        request = getattr(
+            getattr(handler_input, "request_envelope", None), "request", None
+        )
+        request_type = getattr(request, "object_type", None) or ""
+        if isinstance(request_type, str) and request_type.startswith("AudioPlayer."):
+            return handler_input.response_builder.response
+
         # get localization data
-        data = handler_input.attributes_manager.request_attributes["_"]
+        request_attributes = getattr(
+            getattr(handler_input, "attributes_manager", None),
+            "request_attributes",
+            None,
+        ) or {}
+        data = request_attributes.get("_") or _LANGUAGE_DATA["en"]
 
         speak_output = data[prompts.SKILL_EXCEPTION]
         handler_input.response_builder.speak(speak_output).set_should_end_session(True)
