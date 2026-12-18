@@ -36,6 +36,7 @@ handler = logging.StreamHandler(sys.stdout)
 handler.setLevel(config.SKILL_LOG_LEVEL)
 handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
 logger.addHandler(handler)
+controller.ensure_plex_token_log_filter(logger)
 
 # Defining the database region, table name and dynamodb persistence adapter
 ddb_region = os.environ.get('DYNAMODB_PERSISTENCE_REGION')

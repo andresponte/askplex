@@ -1,5 +1,7 @@
 import json
+import logging
 import random
+import re
 from xml.sax.saxutils import escape
 from datetime import datetime
 from functools import lru_cache
@@ -41,6 +43,56 @@ PERSISTENT_ATTRIBUTES_DIRTY_KEY = "_persistent_attributes_dirty"
 PREVIOUS_TRACK_RESTART_THRESHOLD_MS = 3000
 PLEX_TOKEN_QUERY_PARAM = "X-Plex-Token"
 PERSISTED_TRACK_URL_FIELDS = ("uri", "artist_art", "album_art")
+_PLEX_TOKEN_PATTERN = re.compile(
+    r"(?i)(X-Plex-Token(?:=|%3D))([^&\s'\"\)\]>]+)"
+)
+
+
+def sanitize_plex_secrets(text: str) -> str:
+    """Redact X-Plex-Token query parameters and configured token values from text."""
+    sanitized = _PLEX_TOKEN_PATTERN.sub(r"\1[REDACTED]", text)
+    configured_token = getattr(config, "PMS_SERVER_TOKEN", None)
+    if isinstance(configured_token, str) and len(configured_token) >= 4:
+        sanitized = sanitized.replace(configured_token, "[REDACTED]")
+    return sanitized
+
+
+class PlexTokenSanitizingFilter(logging.Filter):
+    """Logging filter that redacts Plex tokens from log messages and tracebacks."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        sanitized_message = sanitize_plex_secrets(message)
+        if sanitized_message != message:
+            record.msg = sanitized_message
+            record.args = ()
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = sanitize_plex_secrets(record.exc_text)
+        return True
+
+
+def ensure_plex_token_log_filter(target_logger: Optional[Logger]) -> None:
+    """Attach PlexTokenSanitizingFilter once to a logger instance."""
+    if target_logger is None or not hasattr(target_logger, "filters"):
+        return
+    if not any(
+        isinstance(existing, PlexTokenSanitizingFilter)
+        for existing in target_logger.filters
+    ):
+        target_logger.addFilter(PlexTokenSanitizingFilter())
+
+
+def _require_https_url(url: str, description: str) -> str:
+    if urlsplit(url).scheme.lower() != "https":
+        raise ValueError(f"{description} must use HTTPS")
+    return url
+
+
+def _create_plex_server() -> PlexServer:
+    server_url = _require_https_url(config.PMS_SERVER_URL or "", "PMS_SERVER_URL")
+    return PlexServer(server_url, config.PMS_SERVER_TOKEN)
 
 
 def escape_ssml_text(value) -> str:
@@ -70,7 +122,11 @@ def strip_plex_token_from_url(url: Optional[str]) -> Optional[str]:
 
 def add_plex_token_to_url(url: Optional[str]) -> Optional[str]:
     url = strip_plex_token_from_url(url)
-    if url is None or not config.PMS_SERVER_TOKEN:
+    if url is None:
+        return None
+
+    _require_https_url(url, "Plex stream URL")
+    if not config.PMS_SERVER_TOKEN:
         return url
 
     url_parts = urlsplit(url)
@@ -188,6 +244,7 @@ class Controller:
             handler_input (HandlerInput): The handler input instance.
         """
 
+        ensure_plex_token_log_filter(logger)
         self.logger = logger
         """Logger"""
 
@@ -885,7 +942,7 @@ class Controller:
         self._set_persistent_value(playback_info, "artist_radio_last_seed", seed_id)
         lookup_stage = "connect to Plex"
         try:
-            self.plex_server = PlexServer(config.PMS_SERVER_URL, config.PMS_SERVER_TOKEN)
+            self.plex_server = _create_plex_server()
             artist_radio_anchor_id = playback_info.get("artist_radio_anchor_id")
             if artist_radio_anchor_id is not None:
                 lookup_stage = "load anchored artist"
@@ -1194,7 +1251,7 @@ class Controller:
         section_name = config.PMS_DEFAULT_SECTION_NAME
 
         try:
-            self.plex_server = PlexServer(config.PMS_SERVER_URL, config.PMS_SERVER_TOKEN)
+            self.plex_server = _create_plex_server()
             self.section = self.plex_server.library.section(section_name)
         except NotFound  as exception:
             speak_output = data[prompts.PMS_SECTION_NOT_FOUND].format(
