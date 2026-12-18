@@ -147,6 +147,29 @@ class SessionEndedRequestHandler(AbstractRequestHandler):
         return handler_input.response_builder.response
 
 
+class ExceptionEncounteredHandler(AbstractRequestHandler):
+    """
+    Handler for the 'System.ExceptionEncountered' request.
+    Logs the error details reported by Alexa and returns an empty response.
+    """
+
+    def can_handle(self, handler_input):
+        # type: (HandlerInput) -> bool
+        return is_request_type("System.ExceptionEncountered")(handler_input)
+
+    def handle(self, handler_input):
+        # type: (HandlerInput) -> Response
+        request = handler_input.request_envelope.request
+        error = getattr(request, "error", None)
+        cause = getattr(request, "cause", None)
+        logger.error(
+            "Received System.ExceptionEncountered (error.type=%s, cause.request_id=%s)",
+            getattr(error, "type", None) or "unknown",
+            getattr(cause, "request_id", None) or "unknown",
+        )
+        return handler_input.response_builder.response
+
+
 class LaunchRequestHandler(AbstractRequestHandler):
     """
     Handler for a launch request" and "AMAZON.NavigateHomeIntent" intent.
@@ -803,7 +826,10 @@ class CatchAllExceptionHandler(AbstractExceptionHandler):
             getattr(handler_input, "request_envelope", None), "request", None
         )
         request_type = getattr(request, "object_type", None) or ""
-        if isinstance(request_type, str) and request_type.startswith("AudioPlayer."):
+        if isinstance(request_type, str) and (
+            request_type.startswith(("AudioPlayer.", "PlaybackController."))
+            or request_type in {"System.ExceptionEncountered", "SessionEndedRequest"}
+        ):
             return handler_input.response_builder.response
 
         # get localization data
@@ -999,6 +1025,7 @@ sb = CustomSkillBuilder(persistence_adapter = dynamodb_adapter)
 # Register Intent Handlers
 sb.add_request_handler(CheckAudioInterfaceHandler())
 sb.add_request_handler(SessionEndedRequestHandler())
+sb.add_request_handler(ExceptionEncounteredHandler())
 sb.add_request_handler(LaunchRequestHandler())
 sb.add_request_handler(YesHandler())
 sb.add_request_handler(NoHandler())

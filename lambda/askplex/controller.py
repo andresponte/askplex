@@ -573,6 +573,29 @@ class Controller:
         return AudioItem(stream=stream, metadata=metadata)
 
 
+    def _play_current_track(self, offset: Optional[int] = None) -> Response:
+        persistence_attr = self.handler_input.attributes_manager.persistent_attributes
+        playback_info = persistence_attr.get("playback_info")
+        current_track = self.get_current_track()
+
+        self._set_persistent_value(playback_info, "next_stream_enqueued", False)
+
+        if current_track is None:
+            self._set_persistent_value(playback_info, "in_playback_session", False)
+            return self.handler_input.response_builder.response
+
+        playback_offset = (
+            int(playback_info["offset_in_ms"]) if offset is None else offset
+        )
+        directive = PlayDirective(
+            play_behavior=PlayBehavior.REPLACE_ALL,
+            audio_item=self.track_to_audio_item(current_track, playback_offset, None),
+        )
+        self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
+
+        return self.handler_input.response_builder.response
+
+
     def resume_playback (self) -> Response:
         """
         Handles the resume command.
@@ -592,25 +615,13 @@ class Controller:
             )
             return self.handler_input.response_builder.response
 
-        current_track = self.get_current_track()
-
-        self._set_persistent_value(playback_info, "next_stream_enqueued", False)
-
-        if current_track is None:
-            self._set_persistent_value(playback_info, "in_playback_session", False)
-            return self.handler_input.response_builder.response
-
-        offset = int(playback_info["offset_in_ms"])
-        directive = PlayDirective(play_behavior=PlayBehavior.REPLACE_ALL, audio_item=self.track_to_audio_item(current_track, offset, None))
-        self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
-
-        return self.handler_input.response_builder.response
+        return self._play_current_track()
 
 
     def start_playback (self) -> Response:
         """
         Handles the start over command.
-        This method resets the offset of the current track and then resumes playback.
+        This method resets the offset of the current track and starts playback from the beginning.
         Returns:
             Response: The response object with the play directive and the current track
             in audio item format. If there is no current track, the response object is empty.
@@ -622,11 +633,7 @@ class Controller:
 
         self._set_persistent_value(playback_info, "offset_in_ms", 0)
 
-        if self.get_current_track() is None:
-            self._set_persistent_value(playback_info, "in_playback_session", False)
-            return self.handler_input.response_builder.response
-
-        return self.resume_playback()
+        return self._play_current_track(offset=0)
 
 
     def pause_playback (self) -> Response:
@@ -1730,7 +1737,7 @@ class Controller:
                 return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         playlist_name = data[prompts.PMS_PLNAME_MUSIC_BY_ARTIST].format(
-            escape_ssml_text(matched_artist.title)
+            matched_artist.title
         )
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
@@ -1874,8 +1881,8 @@ class Controller:
             return self.handler_input.response_builder.speak(speak_output).response
 
         playlist_name = data[prompts.PMS_PLNAME_SONG].format(
-            song=escape_ssml_text(plex_track.title),
-            artist=escape_ssml_text(matched_artist.title),
+            song=plex_track.title,
+            artist=matched_artist.title,
         )
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
@@ -1968,9 +1975,17 @@ class Controller:
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
+        if len(plex_track_list) == 0:
+            speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(
+                album=escape_ssml_text(matched_album.title),
+                artist=escape_ssml_text(matched_artist.title),
+            )
+            self.logger.error(speak_output)
+            return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
+
         playlist_name = data[prompts.PMS_PLNAME_ALBUM].format(
-            album=escape_ssml_text(matched_album.title),
-            artist=escape_ssml_text(matched_artist.title),
+            album=matched_album.title,
+            artist=matched_artist.title,
         )
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
@@ -2037,7 +2052,7 @@ class Controller:
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         playlist_name = data[prompts.PMS_PLNAME_PLAYLIST].format(
-            escape_ssml_text(requested_playlist)
+            requested_playlist
         )
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
