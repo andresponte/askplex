@@ -331,19 +331,21 @@ class Controller:
         playback_info = persistence_attr.get("playback_info")
 
         index = int(playback_info["index"])
-        playlist_len = len(playback_info["playlist"])
+        play_order = playback_info["play_order"]
+        order_len = len(play_order)
 
-        if playlist_len == 0 or (index == (playlist_len - 1) and not playback_setting["loop"]):
+        if order_len == 0 or index < 0 or index >= order_len:
+            return None
+        if index == (order_len - 1) and not playback_setting["loop"]:
             return None
 
-        index = (index + 1) % playlist_len
+        index = (index + 1) % order_len
 
         if update_index:
             self._set_persistent_value(playback_info, "index", index)
             self._set_persistent_value(playback_info, "offset_in_ms", 0)
             self._set_persistent_value(playback_info, "playback_index_changed", True)
 
-        play_order = playback_info["play_order"]
         return playback_info["playlist"].get(str(play_order[index]))
 
 
@@ -360,18 +362,20 @@ class Controller:
         playback_info = persistence_attr.get("playback_info")
 
         index = int(playback_info["index"])
-        playlist_len = len(playback_info["playlist"])
+        play_order = playback_info["play_order"]
+        order_len = len(play_order)
 
-        if playlist_len == 0 or (index == 0 and not playback_setting["loop"]):
+        if order_len == 0 or index < 0 or index >= order_len:
+            return None
+        if index == 0 and not playback_setting["loop"]:
             return None
 
-        index = (index - 1) if index > 0 else (playlist_len - 1)
+        index = (index - 1) if index > 0 else (order_len - 1)
 
         self._set_persistent_value(playback_info, "index", index)
         self._set_persistent_value(playback_info, "offset_in_ms", 0)
         self._set_persistent_value(playback_info, "playback_index_changed", True)
 
-        play_order = playback_info["play_order"]
         return playback_info["playlist"].get(str(play_order[index]))
 
 
@@ -387,11 +391,11 @@ class Controller:
         playback_info = persistence_attr.get("playback_info")
 
         index = int(playback_info["index"])
-        playlist_len = len(playback_info["playlist"])
+        play_order = playback_info["play_order"]
 
-        if index < playlist_len:
-            play_order = playback_info["play_order"]
+        if 0 <= index < len(play_order):
             return playback_info["playlist"].get(str(play_order[index]))
+        return None
 
 
     def _sync_playback_index_with_token(self, token) -> bool:
@@ -456,21 +460,28 @@ class Controller:
 
         index = int(playback_info["index"])
         play_order = playback_info["play_order"]
-        playlist_index = int(play_order[index])
-        playlist_len = len(playback_info["playlist"])
+        playlist = playback_info["playlist"]
+        if not play_order or not playlist:
+            return
 
-        play_order = [l for l in range(0, playlist_len)]
+        sorted_keys = sorted(int(key) for key in playlist.keys())
+        if not (0 <= index < len(play_order)):
+            index = 0
+        current_key = int(play_order[index])
+        if current_key not in sorted_keys:
+            current_key = sorted_keys[0]
 
         if shuffle:
-            play_order.pop(playlist_index)
-            random.shuffle(play_order)
-            play_order.insert(0, playlist_index)
-            index = 0
+            remaining = [key for key in sorted_keys if key != current_key]
+            random.shuffle(remaining)
+            new_play_order = [current_key] + remaining
+            new_index = 0
         else:
-            index = playlist_index
+            new_play_order = sorted_keys
+            new_index = new_play_order.index(current_key)
 
-        self._set_persistent_value(playback_info, "play_order", play_order)
-        self._set_persistent_value(playback_info, "index", index)
+        self._set_persistent_value(playback_info, "play_order", new_play_order)
+        self._set_persistent_value(playback_info, "index", new_index)
         self._set_persistent_value(playback_info, "playback_index_changed", True)
 
 
@@ -732,8 +743,11 @@ class Controller:
         self.logger.debug('In loop_playback()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_setting = persistence_attr.get("playback_setting")
+        playback_info = persistence_attr.get("playback_info")
 
         self._set_persistent_value(playback_setting, "loop", enable)
+        if playback_info is not None:
+            self._set_persistent_value(playback_info, "next_stream_enqueued", False)
 
         return self.handler_input.response_builder.response
 
@@ -748,6 +762,14 @@ class Controller:
         """
 
         self.logger.debug('In shuffle_playback()')
+        persistence_attr = self.handler_input.attributes_manager.persistent_attributes
+        playback_setting = persistence_attr.get("playback_setting")
+        playback_info = persistence_attr.get("playback_info")
+
+        if playback_setting is not None:
+            self._set_persistent_value(playback_setting, "shuffle", enable)
+        if playback_info is not None:
+            self._set_persistent_value(playback_info, "next_stream_enqueued", False)
 
         self.shuffle_play_order(enable)
 
