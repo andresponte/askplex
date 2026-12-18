@@ -14,7 +14,16 @@ import unidecode
 from copy import deepcopy
 from boto3.dynamodb.types import TypeSerializer
 from ask_sdk_model import Response
-from ask_sdk_model.interfaces.audioplayer import AudioItem, Stream, AudioItemMetadata, PlayDirective, PlayBehavior, StopDirective
+from ask_sdk_model.interfaces.audioplayer import (
+    AudioItem,
+    ClearBehavior,
+    ClearQueueDirective,
+    Stream,
+    AudioItemMetadata,
+    PlayDirective,
+    PlayBehavior,
+    StopDirective,
+)
 from ask_sdk_model.interfaces import display
 from ask_sdk_core.handler_input import HandlerInput
 from ask_sdk_core.utils import get_slot_value_v2
@@ -744,6 +753,29 @@ class Controller:
         return self.handler_input.response_builder.response
 
 
+    def _update_enqueued_stream_after_queue_change(self, was_enqueued: bool) -> None:
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
+        if playback_info is None or not was_enqueued:
+            return
+
+        next_track = self.get_next_track(False)
+        if next_track is None:
+            self._set_persistent_value(playback_info, "next_stream_enqueued", False)
+            self.handler_input.response_builder.add_directive(
+                ClearQueueDirective(clear_behavior=ClearBehavior.CLEAR_ENQUEUED)
+            ).set_should_end_session(True)
+            return
+
+        self._set_persistent_value(playback_info, "next_stream_enqueued", True)
+        directive = PlayDirective(
+            play_behavior=PlayBehavior.REPLACE_ENQUEUED,
+            audio_item=self.track_to_audio_item(next_track, 0, None),
+        )
+        self.handler_input.response_builder.add_directive(directive).set_should_end_session(True)
+
+
     def loop_playback(self, enable: bool) -> Response:
         """
         Toggles playlist loop.
@@ -757,10 +789,10 @@ class Controller:
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_setting = persistence_attr.get("playback_setting")
         playback_info = persistence_attr.get("playback_info")
+        was_enqueued = bool(playback_info and playback_info.get("next_stream_enqueued"))
 
         self._set_persistent_value(playback_setting, "loop", enable)
-        if playback_info is not None:
-            self._set_persistent_value(playback_info, "next_stream_enqueued", False)
+        self._update_enqueued_stream_after_queue_change(was_enqueued)
 
         return self.handler_input.response_builder.response
 
@@ -778,13 +810,13 @@ class Controller:
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_setting = persistence_attr.get("playback_setting")
         playback_info = persistence_attr.get("playback_info")
+        was_enqueued = bool(playback_info and playback_info.get("next_stream_enqueued"))
 
         if playback_setting is not None:
             self._set_persistent_value(playback_setting, "shuffle", enable)
-        if playback_info is not None:
-            self._set_persistent_value(playback_info, "next_stream_enqueued", False)
 
         self.shuffle_play_order(enable)
+        self._update_enqueued_stream_after_queue_change(was_enqueued)
 
         return self.handler_input.response_builder.response
 
@@ -915,11 +947,13 @@ class Controller:
 
         self._sync_playback_index_with_token(request.token)
         self._mark_artist_radio_started()
-        self._set_persistent_value(
-            playback_info,
-            "offset_in_ms",
-            request.offset_in_milliseconds,
-        )
+        offset = getattr(request, "offset_in_milliseconds", None)
+        if isinstance(offset, int) and not isinstance(offset, bool) and offset >= 0:
+            self._set_persistent_value(
+                playback_info,
+                "offset_in_ms",
+                offset,
+            )
         self._set_persistent_value(playback_info, "in_playback_session", True)
 
         return self.handler_input.response_builder.response
@@ -1222,6 +1256,31 @@ class Controller:
         return True
 
 
+    def _is_stale_previous_track_finished_event(self, event_token: str) -> bool:
+        persistence_attr = self.handler_input.attributes_manager.persistent_attributes
+        playback_info = persistence_attr.get("playback_info")
+        play_order = playback_info["play_order"]
+        order_len = len(play_order)
+        current_index = int(playback_info["index"])
+        if order_len <= 1 or not (0 <= current_index < order_len):
+            return False
+
+        current_track = self.get_current_track()
+        if current_track and str(current_track.get("id")) == event_token:
+            return False
+
+        loop_enabled = bool(persistence_attr.get("playback_setting", {}).get("loop"))
+        if current_index > 0:
+            previous_index = current_index - 1
+        elif loop_enabled:
+            previous_index = order_len - 1
+        else:
+            return False
+
+        previous_track = playback_info["playlist"].get(str(play_order[previous_index]))
+        return bool(previous_track and str(previous_track.get("id")) == event_token)
+
+
     def playback_finished (self) -> Response:
         """
         Handles the event when playback is finished.
@@ -1233,6 +1292,19 @@ class Controller:
         """
 
         self.logger.debug('In playback_finished()')
+        request = self.handler_input.request_envelope.request
+        event_token = getattr(request, "token", None)
+        if (
+            isinstance(event_token, str)
+            and event_token
+            and self._is_stale_previous_track_finished_event(event_token)
+        ):
+            self.logger.debug(
+                "Ignoring late PlaybackFinished event for previous track token %r",
+                event_token,
+            )
+            return self.handler_input.response_builder.response
+
         if not self._is_current_playback_event():
             return self.handler_input.response_builder.response
 
