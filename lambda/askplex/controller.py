@@ -43,6 +43,11 @@ PERSISTENT_ATTRIBUTES_DIRTY_KEY = "_persistent_attributes_dirty"
 PREVIOUS_TRACK_RESTART_THRESHOLD_MS = 3000
 PLEX_TOKEN_QUERY_PARAM = "X-Plex-Token"
 PERSISTED_TRACK_URL_FIELDS = ("uri", "artist_art", "album_art")
+MAX_CONSECUTIVE_PLAYBACK_FAILURES = 3
+NON_RETRYABLE_PLAYBACK_ERROR_TYPES = {
+    "MEDIA_ERROR_SERVICE_UNAVAILABLE",
+    "MEDIA_ERROR_INVALID_REQUEST",
+}
 _PLEX_TOKEN_PATTERN = re.compile(
     r"(?i)(X-Plex-Token(?:=|%3D))([^&\s'\"\)\]>]+)"
 )
@@ -499,6 +504,7 @@ class Controller:
         playback_info.pop("artist_radio_last_seed", None)
         playback_info.pop("artist_radio_recent_ids", None)
         self._set_persistent_value(playback_info, "artist_radio_started", False)
+        self._set_persistent_value(playback_info, "consecutive_playback_failures", 0)
         self._persistent_attributes_size_bytes = None
 
 
@@ -848,6 +854,7 @@ class Controller:
 
         self._sync_playback_index_with_token(request.token)
         self._mark_artist_radio_started()
+        self._set_persistent_value(playback_info, "consecutive_playback_failures", 0)
         self._set_persistent_value(playback_info, "in_playback_session", True)
 
         return self.handler_input.response_builder.response
@@ -1218,13 +1225,48 @@ class Controller:
         """
         Handles the playback failure scenario
         This method is called when a playback failure occurs. It logs the event,
-        and tries with the next track in the queue.
+        and tries with the next track in the queue up to a bounded retry limit.
         Returns:
             Response: The response object with no output speech.
         """
 
         self.logger.debug('In playback_failed()')
         if not self._is_current_playback_event():
+            return self.handler_input.response_builder.response
+
+        request = self.handler_input.request_envelope.request
+        playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
+            "playback_info"
+        )
+        error = getattr(request, "error", None)
+        raw_error_type = getattr(error, "type", None)
+        error_type = (
+            getattr(raw_error_type, "value", str(raw_error_type))
+            if raw_error_type is not None
+            else None
+        )
+
+        failure_count = int(playback_info.get("consecutive_playback_failures") or 0) + 1
+        self._set_persistent_value(
+            playback_info, "consecutive_playback_failures", failure_count
+        )
+
+        if (
+            error_type in NON_RETRYABLE_PLAYBACK_ERROR_TYPES
+            or failure_count > MAX_CONSECUTIVE_PLAYBACK_FAILURES
+        ):
+            self.logger.warning(
+                "Stopping playback after failure (count=%s, error_type=%s)",
+                failure_count,
+                error_type,
+            )
+            self._set_persistent_value(playback_info, "in_playback_session", False)
+            self._set_persistent_value(playback_info, "next_stream_enqueued", False)
+            return self.handler_input.response_builder.response
+
+        if self.get_next_track(False) is None:
+            self._set_persistent_value(playback_info, "in_playback_session", False)
+            self._set_persistent_value(playback_info, "next_stream_enqueued", False)
             return self.handler_input.response_builder.response
 
         return self.next_playback()
