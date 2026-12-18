@@ -186,7 +186,7 @@ class Controller:
             Adds a track to the playlist.
         get_next_track(update_index: bool) -> Dict:
             Retrieves the next track in the playlist.
-        get_prevous_track() -> Dict:
+        get_previous_track() -> Dict:
             Retrieves the previous track in the playlist.
         get_current_track() -> Dict:
             Retrieves the current track in the playlist.
@@ -349,14 +349,14 @@ class Controller:
         return playback_info["playlist"].get(str(play_order[index]))
 
 
-    def get_prevous_track(self) -> Dict:
+    def get_previous_track(self) -> Dict:
         """
         Retrieves the previous track in the playlist.
         Returns:
             Dict: The previous track information
         """
 
-        self.logger.debug('In get_prevous_track()')
+        self.logger.debug('In get_previous_track()')
         persistence_attr = self.handler_input.attributes_manager.persistent_attributes
         playback_setting = persistence_attr.get("playback_setting")
         playback_info = persistence_attr.get("playback_info")
@@ -689,7 +689,7 @@ class Controller:
         if int(current_offset) > PREVIOUS_TRACK_RESTART_THRESHOLD_MS:
             return self.start_playback()
 
-        previous_track = self.get_prevous_track()
+        previous_track = self.get_previous_track()
         if previous_track is None:
             return self.start_playback()
 
