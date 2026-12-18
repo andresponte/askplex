@@ -1,5 +1,6 @@
 import json
 import random
+from xml.sax.saxutils import escape
 from datetime import datetime
 from functools import lru_cache
 from logging import Logger
@@ -40,6 +41,12 @@ PERSISTENT_ATTRIBUTES_DIRTY_KEY = "_persistent_attributes_dirty"
 PREVIOUS_TRACK_RESTART_THRESHOLD_MS = 3000
 PLEX_TOKEN_QUERY_PARAM = "X-Plex-Token"
 PERSISTED_TRACK_URL_FIELDS = ("uri", "artist_art", "album_art")
+
+
+def escape_ssml_text(value) -> str:
+    if value is None:
+        return ""
+    return escape(str(value))
 
 
 def strip_plex_token_from_url(url: Optional[str]) -> Optional[str]:
@@ -703,7 +710,10 @@ class Controller:
         if current_track == None:
             return self.handler_input.response_builder.response
 
-        speak_output = data[prompts.SKILL_SONG_DETAILS].format(song=current_track["title"], artist=current_track["artist"])
+        speak_output = data[prompts.SKILL_SONG_DETAILS].format(
+            song=escape_ssml_text(current_track["title"]),
+            artist=escape_ssml_text(current_track["artist"]),
+        )
         self.logger.info(speak_output)
 
         self.handler_input.response_builder.speak(speak_output).set_should_end_session(True)
@@ -1187,7 +1197,9 @@ class Controller:
             self.plex_server = PlexServer(config.PMS_SERVER_URL, config.PMS_SERVER_TOKEN)
             self.section = self.plex_server.library.section(section_name)
         except NotFound  as exception:
-            speak_output = data[prompts.PMS_SECTION_NOT_FOUND].format(section_name)
+            speak_output = data[prompts.PMS_SECTION_NOT_FOUND].format(
+                escape_ssml_text(section_name)
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
         except Exception as exception:
@@ -1219,7 +1231,9 @@ class Controller:
         playback_info = self.handler_input.attributes_manager.persistent_attributes.get(
             "playback_info"
         )
-        speak_output = data[prompts.PMS_PLAYING].format(playlist_name)
+        speak_output = data[prompts.PMS_PLAYING].format(
+            escape_ssml_text(playlist_name)
+        )
         if playback_info.get("playlist_truncated"):
             if playback_info.get("playlist"):
                 speak_output += " " + data[prompts.PMS_PLAYLIST_SIZE_LIMIT]
@@ -1535,12 +1549,16 @@ class Controller:
         try:
             matched_artist = self.search_best_artist(artist.value)
         except Exception as exception:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(artist.value)
+            speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(
+                escape_ssml_text(artist.value)
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
         if matched_artist is None:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
+            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(
+                escape_ssml_text(artist.value)
+            )
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
@@ -1553,7 +1571,9 @@ class Controller:
                 speak_output = data[prompts.PMS_TRACKS_SEARCH_EMPTY]
                 return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
-        playlist_name = data[prompts.PMS_PLNAME_MUSIC_BY_ARTIST].format(matched_artist.title)
+        playlist_name = data[prompts.PMS_PLNAME_MUSIC_BY_ARTIST].format(
+            escape_ssml_text(matched_artist.title)
+        )
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
         self.add_plex_tracks(plex_track_list)
@@ -1596,12 +1616,16 @@ class Controller:
         try:
             matched_artist = self.search_best_artist(artist.value)
         except Exception as exception:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(artist.value)
+            speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(
+                escape_ssml_text(artist.value)
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
         if matched_artist is None:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
+            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(
+                escape_ssml_text(artist.value)
+            )
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
@@ -1609,14 +1633,16 @@ class Controller:
             matching_tracks = self.search_best_tracks(song.value, matched_artist)
         except Exception as exception:
             speak_output = data[prompts.PMS_SONG_SEARCH_ERROR].format(
-                song=song.value, artist=matched_artist.title
+                song=escape_ssml_text(song.value),
+                artist=escape_ssml_text(matched_artist.title),
             )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
         if not matching_tracks:
             speak_output = data[prompts.PMS_SONG_SEARCH_EMPTY].format(
-                song=song.value, artist=matched_artist.title
+                song=escape_ssml_text(song.value),
+                artist=escape_ssml_text(matched_artist.title),
             )
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
@@ -1675,13 +1701,15 @@ class Controller:
                     )
         except Exception as exception:
             speak_output = data[prompts.PMS_SONG_SEARCH_ERROR].format(
-                song=song.value, artist=matched_artist.title
+                song=escape_ssml_text(song.value),
+                artist=escape_ssml_text(matched_artist.title),
             )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
         playlist_name = data[prompts.PMS_PLNAME_SONG].format(
-            song=plex_track.title, artist=matched_artist.title
+            song=escape_ssml_text(plex_track.title),
+            artist=escape_ssml_text(matched_artist.title),
         )
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
@@ -1725,12 +1753,16 @@ class Controller:
         try:
             matched_artist = self.search_best_artist(artist.value)
         except Exception as exception:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(artist.value)
+            speak_output = data[prompts.PMS_ARTIST_SEARCH_ERROR].format(
+                escape_ssml_text(artist.value)
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
         if matched_artist is None:
-            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(artist.value)
+            speak_output = data[prompts.PMS_ARTIST_SEARCH_EMPTY].format(
+                escape_ssml_text(artist.value)
+            )
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
@@ -1738,14 +1770,16 @@ class Controller:
             album_best_match = self.search_best_album(album.value, matched_artist)
         except Exception as exception:
             speak_output = data[prompts.PMS_ALBUM_SEARCH_ERROR].format(
-                album=album.value, artist=matched_artist.title
+                album=escape_ssml_text(album.value),
+                artist=escape_ssml_text(matched_artist.title),
             )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
         if album_best_match is None:
             speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(
-                album=album.value, artist=matched_artist.title
+                album=escape_ssml_text(album.value),
+                artist=escape_ssml_text(matched_artist.title),
             )
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
@@ -1755,19 +1789,22 @@ class Controller:
             plex_track_list = matched_artist.album(album_best_match)
         except NotFound  as exception:
             speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(
-                album=album.value, artist=matched_artist.title
+                album=escape_ssml_text(album.value),
+                artist=escape_ssml_text(matched_artist.title),
             )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
         except Exception as exception:
             speak_output = data[prompts.PMS_ALBUM_SEARCH_ERROR].format(
-                album=album.value, artist=matched_artist.title
+                album=escape_ssml_text(album.value),
+                artist=escape_ssml_text(matched_artist.title),
             )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
         playlist_name = data[prompts.PMS_PLNAME_ALBUM].format(
-            album=album_best_match, artist=matched_artist.title
+            album=escape_ssml_text(album_best_match),
+            artist=escape_ssml_text(matched_artist.title),
         )
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
@@ -1814,20 +1851,28 @@ class Controller:
                 f"{playlist_obj.key}/items", maxresults=config.PMS_DEFAULT_MAX_RESULTS
             )
         except NotFound  as exception:
-            speak_output = data[prompts.PMS_PLAYLIST_SEARCH_EMPTY].format(playlist.value)
+            speak_output = data[prompts.PMS_PLAYLIST_SEARCH_EMPTY].format(
+                escape_ssml_text(playlist.value)
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
         except Exception as exception:
-            speak_output = data[prompts.PMS_PLAYLIST_SEARCH_ERROR].format(playlist.value)
+            speak_output = data[prompts.PMS_PLAYLIST_SEARCH_ERROR].format(
+                escape_ssml_text(playlist.value)
+            )
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
         if len(plex_track_list) == 0:
-            speak_output = data[prompts.PMS_PLAYLIST_EMPTY].format(playlist.value)
+            speak_output = data[prompts.PMS_PLAYLIST_EMPTY].format(
+                escape_ssml_text(playlist.value)
+            )
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
-        playlist_name = data[prompts.PMS_PLNAME_PLAYLIST].format(playlist.value)
+        playlist_name = data[prompts.PMS_PLNAME_PLAYLIST].format(
+            escape_ssml_text(playlist.value)
+        )
         self.clear_playlist()
         self.set_playlist_name(playlist_name)
         self.add_plex_tracks(plex_track_list)
