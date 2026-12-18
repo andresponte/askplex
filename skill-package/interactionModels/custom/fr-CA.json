@@ -95,12 +95,6 @@
             "Joue des chansons de l'artiste {artist}",
             "Joue des chansons du chanteur {artist}",
             "Joue des chansons du groupe {artist}",
-            "Joue des chansons de l'artiste {artist}",
-            "Joue des chansons du chanteur {artist}",
-            "Joue des chansons du groupe {artist}",
-            "Joue de la musique de l'artiste {artist}",
-            "Joue de la musique du chanteur {artist}",
-            "Joue de la musique du groupe {artist}",
             "Joue de la musique de l'artiste {artist}",
             "Joue de la musique du chanteur {artist}",
             "Joue de la musique du groupe {artist}"
@@ -141,7 +135,6 @@
           "name": "PlayAlbumByArtist",
           "samples": [
             "L'album {album} de {artist}",
-            "Joue {album} de {artist}",
             "Joue l'album {album} de {artist}",
             "Joue l'album {album} de l'artiste {artist}",
             "Joue l'album {album} du chanteur {artist}",

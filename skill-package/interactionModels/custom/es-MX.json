@@ -1,7 +1,6 @@
 {
   "interactionModel": {
     "languageModel": {
-      "invocationName": "askplex",
       "intents": [
         {
           "name": "AMAZON.CancelIntent",
@@ -66,7 +65,6 @@
             "cómo se llama la canción",
             "cómo se llama la canción que está sonando",
             "qué es esto",
-            "qué está sonando",
             "cuál es el nombre de esta canción",
             "cuál es el nombre de la canción",
             "de quién es esta canción",

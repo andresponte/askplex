@@ -63,9 +63,8 @@
             "Was wird gerade gespielt",
             "Wie heißt dieses Lied",
             "Wie heißt das Lied",
-            "Wie heißt das Lied, das gerade läuft",
+            "Wie heißt das Lied das gerade läuft",
             "Was ist das",
-            "Was läuft gerade",
             "Wer singt dieses Lied",
             "Wer ist der Künstler dieses Liedes",
             "Wer singt das"
@@ -138,7 +137,6 @@
           "name": "PlayAlbumByArtist",
           "samples": [
             "Album {album} von {artist}",
-            "Spiele {album} von {artist}",
             "Spiele das Album {album} von {artist}",
             "Spiele das Album {album} von Künstler {artist}",
             "Spiele das Album {album} vom Sänger {artist}",

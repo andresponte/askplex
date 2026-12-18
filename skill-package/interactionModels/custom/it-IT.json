@@ -122,8 +122,7 @@
             "Riproduci la canzone {song} del cantante {artist}",
             "Riproduci la canzone {song} della band {artist}",
             "Riproduci la canzone {song} del {artist}",
-            "Riproduci la canzone {song} dell'artista {artist}",
-            "Riproduci la canzone {song} del cantante {artist}"
+            "Riproduci la canzone {song} dell'artista {artist}"
           ]
         },
         {
@@ -140,7 +139,6 @@
           "name": "PlayAlbumByArtist",
           "samples": [
             "Album {album} di {artist}",
-            "Riproduci {album} di {artist}",
             "Riproduci l'album {album} di {artist}",
             "Riproduci l'album {album} dell'artista {artist}",
             "Riproduci l'album {album} del cantante {artist}",

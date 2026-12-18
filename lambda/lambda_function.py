@@ -36,6 +36,7 @@ handler = logging.StreamHandler(sys.stdout)
 handler.setLevel(config.SKILL_LOG_LEVEL)
 handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
 logger.addHandler(handler)
+controller.ensure_plex_token_log_filter(logger)
 
 # Defining the database region, table name and dynamodb persistence adapter
 ddb_region = os.environ.get('DYNAMODB_PERSISTENCE_REGION')
@@ -146,6 +147,29 @@ class SessionEndedRequestHandler(AbstractRequestHandler):
         return handler_input.response_builder.response
 
 
+class ExceptionEncounteredHandler(AbstractRequestHandler):
+    """
+    Handler for the 'System.ExceptionEncountered' request.
+    Logs the error details reported by Alexa and returns an empty response.
+    """
+
+    def can_handle(self, handler_input):
+        # type: (HandlerInput) -> bool
+        return is_request_type("System.ExceptionEncountered")(handler_input)
+
+    def handle(self, handler_input):
+        # type: (HandlerInput) -> Response
+        request = handler_input.request_envelope.request
+        error = getattr(request, "error", None)
+        cause = getattr(request, "cause", None)
+        logger.error(
+            "Received System.ExceptionEncountered (error.type=%s, cause.request_id=%s)",
+            getattr(error, "type", None) or "unknown",
+            getattr(cause, "request_id", None) or "unknown",
+        )
+        return handler_input.response_builder.response
+
+
 class LaunchRequestHandler(AbstractRequestHandler):
     """
     Handler for a launch request" and "AMAZON.NavigateHomeIntent" intent.
@@ -210,12 +234,16 @@ class LaunchRequestHandler(AbstractRequestHandler):
             )
             if current_track_title and current_track_artist:
                 resume_label = data[prompts.PMS_PLNAME_SONG].format(
-                    song=current_track_title,
-                    artist=current_track_artist,
+                    song=controller.escape_ssml_text(current_track_title),
+                    artist=controller.escape_ssml_text(current_track_artist),
                 )
             else:
-                resume_label = playback_info.get("playlist_name")
-            speak_output = data[prompts.SKILL_WELCOME_PLAYBACK].format(resume_label)
+                resume_label = controller.escape_ssml_text(
+                    playback_info.get("playlist_name")
+                )
+            speak_output = data[prompts.SKILL_WELCOME_PLAYBACK].format(
+                resume_label
+            )
             reprompt = data[prompts.SKILL_WELCOME_PLAYBACK_REPROMPT]
             session_attr["request"]="resume"
 
@@ -794,8 +822,23 @@ class CatchAllExceptionHandler(AbstractExceptionHandler):
         logger.info("In CatchAllExceptionHandler()")
         logger.error(exception, exc_info=True)
 
+        request = getattr(
+            getattr(handler_input, "request_envelope", None), "request", None
+        )
+        request_type = getattr(request, "object_type", None) or ""
+        if isinstance(request_type, str) and (
+            request_type.startswith(("AudioPlayer.", "PlaybackController."))
+            or request_type in {"System.ExceptionEncountered", "SessionEndedRequest"}
+        ):
+            return handler_input.response_builder.response
+
         # get localization data
-        data = handler_input.attributes_manager.request_attributes["_"]
+        request_attributes = getattr(
+            getattr(handler_input, "attributes_manager", None),
+            "request_attributes",
+            None,
+        ) or {}
+        data = request_attributes.get("_") or _LANGUAGE_DATA["en"]
 
         speak_output = data[prompts.SKILL_EXCEPTION]
         handler_input.response_builder.speak(speak_output).set_should_end_session(True)
@@ -982,6 +1025,7 @@ sb = CustomSkillBuilder(persistence_adapter = dynamodb_adapter)
 # Register Intent Handlers
 sb.add_request_handler(CheckAudioInterfaceHandler())
 sb.add_request_handler(SessionEndedRequestHandler())
+sb.add_request_handler(ExceptionEncounteredHandler())
 sb.add_request_handler(LaunchRequestHandler())
 sb.add_request_handler(YesHandler())
 sb.add_request_handler(NoHandler())
