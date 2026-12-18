@@ -43,6 +43,7 @@ PERSISTENT_ATTRIBUTES_DIRTY_KEY = "_persistent_attributes_dirty"
 PREVIOUS_TRACK_RESTART_THRESHOLD_MS = 3000
 PLEX_TOKEN_QUERY_PARAM = "X-Plex-Token"
 PERSISTED_TRACK_URL_FIELDS = ("uri", "artist_art", "album_art")
+PMS_REQUEST_TIMEOUT_SECONDS = 4
 MAX_CONSECUTIVE_PLAYBACK_FAILURES = 3
 NON_RETRYABLE_PLAYBACK_ERROR_TYPES = {
     "MEDIA_ERROR_SERVICE_UNAVAILABLE",
@@ -97,7 +98,12 @@ def _require_https_url(url: str, description: str) -> str:
 
 def _create_plex_server() -> PlexServer:
     server_url = _require_https_url(config.PMS_SERVER_URL or "", "PMS_SERVER_URL")
-    return PlexServer(server_url, config.PMS_SERVER_TOKEN)
+    return PlexServer(
+        server_url,
+        config.PMS_SERVER_TOKEN,
+        None,
+        PMS_REQUEST_TIMEOUT_SECONDS,
+    )
 
 
 def escape_ssml_text(value) -> str:
@@ -1575,9 +1581,9 @@ class Controller:
         )
         return complete_matches or matched_tracks
 
-    def find_best_album(
+    def _find_best_album_object(
         self, query: str, candidates: List[Album], artist: Artist
-    ) -> Optional[str]:
+    ) -> Optional[Album]:
         artist_albums = [
             album for album in candidates
             if album.parentTitle
@@ -1586,19 +1592,38 @@ class Controller:
         if not artist_albums:
             return None
 
-        return self.best_match(
+        best_title = self.best_match(
             query, sorted({album.title for album in artist_albums})
         )
+        if best_title is None:
+            return None
 
-    def search_best_album(self, query: str, artist: Artist) -> Optional[str]:
+        for album in artist_albums:
+            if album.title == best_title:
+                return album
+        return None
+
+    def find_best_album(
+        self, query: str, candidates: List[Album], artist: Artist
+    ) -> Optional[str]:
+        matched_album = self._find_best_album_object(query, candidates, artist)
+        return matched_album.title if matched_album is not None else None
+
+    def _search_best_album_object(
+        self, query: str, artist: Artist
+    ) -> Optional[Album]:
         candidates = self.section.searchAlbums(
             title=query, maxresults=config.PMS_DEFAULT_MAX_RESULTS
         )
-        matched_album = self.find_best_album(query, candidates, artist)
+        matched_album = self._find_best_album_object(query, candidates, artist)
         if matched_album is not None:
             return matched_album
 
-        return self.find_best_album(query, artist.albums(), artist)
+        return self._find_best_album_object(query, artist.albums(), artist)
+
+    def search_best_album(self, query: str, artist: Artist) -> Optional[str]:
+        matched_album = self._search_best_album_object(query, artist)
+        return matched_album.title if matched_album is not None else None
 
 
 #
@@ -1828,10 +1853,18 @@ class Controller:
                 if selected_track is not None:
                     plex_track = selected_track
                 else:
-                    plex_track = min(
-                        selection_candidates,
-                        key=lambda track: track.album().originallyAvailableAt or datetime.max
-                    )
+                    album_dates = {}
+
+                    def _track_release_date(track: Track) -> datetime:
+                        cache_key = getattr(track, "parentRatingKey", None)
+                        if cache_key is not None and cache_key in album_dates:
+                            return album_dates[cache_key]
+                        release_date = track.album().originallyAvailableAt or datetime.max
+                        if cache_key is not None:
+                            album_dates[cache_key] = release_date
+                        return release_date
+
+                    plex_track = min(selection_candidates, key=_track_release_date)
         except Exception as exception:
             speak_output = data[prompts.PMS_SONG_SEARCH_ERROR].format(
                 song=escape_ssml_text(song_name),
@@ -1900,7 +1933,7 @@ class Controller:
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
         try:
-            album_best_match = self.search_best_album(album_name, matched_artist)
+            matched_album = self._search_best_album_object(album_name, matched_artist)
         except Exception as exception:
             speak_output = data[prompts.PMS_ALBUM_SEARCH_ERROR].format(
                 album=escape_ssml_text(album_name),
@@ -1909,7 +1942,7 @@ class Controller:
             self.logger.error(exception)
             return self.handler_input.response_builder.speak(speak_output).response
 
-        if album_best_match is None:
+        if matched_album is None:
             speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(
                 album=escape_ssml_text(album_name),
                 artist=escape_ssml_text(matched_artist.title),
@@ -1917,9 +1950,9 @@ class Controller:
             self.logger.error(speak_output)
             return self.handler_input.response_builder.speak(speak_output).ask(speak_output).response
 
-        # Search for the album object
+        # Load tracks directly from the matched Album object
         try:
-            plex_track_list = matched_artist.album(album_best_match)
+            plex_track_list = matched_album.tracks()
         except NotFound  as exception:
             speak_output = data[prompts.PMS_ALBUM_SEARCH_EMPTY].format(
                 album=escape_ssml_text(album_name),
@@ -1936,7 +1969,7 @@ class Controller:
             return self.handler_input.response_builder.speak(speak_output).response
 
         playlist_name = data[prompts.PMS_PLNAME_ALBUM].format(
-            album=escape_ssml_text(album_best_match),
+            album=escape_ssml_text(matched_album.title),
             artist=escape_ssml_text(matched_artist.title),
         )
         self.clear_playlist()
