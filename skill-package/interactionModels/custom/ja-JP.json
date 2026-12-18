@@ -131,10 +131,7 @@
           "name": "PlayAlbumByArtist",
           "samples": [
             "{album}は{artist}のアルバム",
-            "{artist}の{album}を再生して",
-            "{artist}の{album}を再生してください",
-            "{artist}のアルバム{album}を再生して",
-            "{artist}のバンドの{album}を再生して"
+            "{artist}のアルバム{album}を再生して"
           ]
         },
         {

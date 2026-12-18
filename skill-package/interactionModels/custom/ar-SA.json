@@ -136,7 +136,6 @@
           "name": "PlayAlbumByArtist",
           "samples": [
             "ألبوم {album} من {artist}",
-            "شغل {album} من {artist}",
             "شغل الألبوم {album} من {artist}",
             "شغل الألبوم {album} من الفنان {artist}",
             "شغل الألبوم {album} من المغني {artist}",

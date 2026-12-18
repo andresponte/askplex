@@ -139,7 +139,6 @@
           "name": "PlayAlbumByArtist",
           "samples": [
             "अलबम {album} {artist} का",
-            "चलाओ {album} {artist} का",
             "चलाओ अलबम {album} {artist} का",
             "चलाओ अलबम {album} गायक {artist} का",
             "अलबम {album} {artist} का चलाओ",

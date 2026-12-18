@@ -144,8 +144,6 @@
           ],
           "name": "PlayAlbumByArtist",
           "samples": [
-            "Nummer {album} van {artist}",
-            "Speel {album} van {artist}",
             "Speel het album {album} van {artist}",
             "Speel het album {album} van artiest {artist}",
             "Speel het album {album} van zanger {artist}",

@@ -65,7 +65,6 @@
             "What is the name of the song",
             "What is the name of the song that is playing",
             "What is this",
-            "What is playing",
             "Who is this song by",
             "Who is the song by",
             "Who is singing this",
@@ -148,8 +147,6 @@
           ],
           "name": "PlayAlbumByArtist",
           "samples": [
-            "Song {album} by {artist}",
-            "Play {album} by {artist}",
             "Play the album {album} by {artist}",
             "Play the album {album} by artist {artist}",
             "Play the album {album} by singer {artist}",
